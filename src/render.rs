@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use macroquad::miniquad::{Comparison, CullFace, PipelineParams, UniformDesc, UniformType};
 use macroquad::prelude::*;
@@ -97,6 +97,7 @@ fn atmosphere(realm: Realm) -> Atmosphere {
 
 pub struct Renderer {
     meshes: HashMap<Region, Vec<Mesh>>,
+    dirty: HashSet<Region>,
     chunk_material: Material,
     sky_material: Material,
     center: Region,
@@ -145,6 +146,7 @@ impl Renderer {
         .expect("sky shaders must compile");
         Self {
             meshes: HashMap::new(),
+            dirty: HashSet::new(),
             chunk_material,
             sky_material,
             center: [0, 0],
@@ -153,17 +155,19 @@ impl Renderer {
 
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.dirty.clear();
     }
 
     pub fn invalidate(&mut self, pos: Pos) {
-        // Both neighbors and diagonal ambient occlusion reference border cells.
-        for dx in [-1, 1] {
-            for dz in [-1, 1] {
-                self.meshes
-                    .remove(&world::region_at([pos[0] + dx, pos[1], pos[2] + dz]));
+        // Keep the previous surface until the edited chunk and its dependent borders rebuild.
+        for dx in [-1, 0, 1] {
+            for dz in [-1, 0, 1] {
+                let region = world::region_at([pos[0] + dx, pos[1], pos[2] + dz]);
+                if self.meshes.contains_key(&region) {
+                    self.dirty.insert(region);
+                }
             }
         }
-        self.meshes.remove(&world::region_at(pos));
     }
 
     pub fn stream(&mut self, terrain: &mut Terrain, atlas: &Atlas, position: Vec3, budget: usize) {
@@ -172,6 +176,7 @@ impl Renderer {
             self.center = center;
             self.meshes
                 .retain(|p, _| region_distance(*p, center) <= VIEW + 1);
+            self.dirty.retain(|p| self.meshes.contains_key(p));
             terrain
                 .chunks
                 .retain(|p, _| region_distance(*p, center) <= REBUILD_MARGIN);
@@ -193,7 +198,7 @@ impl Renderer {
                         continue;
                     }
                     let p = [center[0] + dx, center[1] + dz];
-                    if self.meshes.contains_key(&p) {
+                    if self.meshes.contains_key(&p) && !self.dirty.contains(&p) {
                         continue;
                     }
                     for hx in -1..=1 {
@@ -202,6 +207,7 @@ impl Renderer {
                         }
                     }
                     self.meshes.insert(p, build_meshes(terrain, atlas, p));
+                    self.dirty.remove(&p);
                     queued += 1;
                 }
             }
