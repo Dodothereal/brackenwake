@@ -244,15 +244,24 @@ impl Excavation<'_> {
             if ceiling - floor < 1 {
                 continue;
             }
+            // Keep the engineered Red Sill aisle free of competing Ember seams.
+            // The outer liner, side passage, and chamber retain natural strata.
+            let allow_ember =
+                self.realm != Realm::Cinderdeep || portal.is_none() || distance > width * width;
             let column = self.column(local);
-            rock.line(column, floor, ceiling + 2);
+            rock.line(column, floor, ceiling + 2, allow_ember);
             if distance > width * width || (distance > 4 && rock.vein < -0.36 && !arch) {
                 continue;
             }
             fill(column, floor - 2, floor - 1, rock.tread());
             fill(column, floor, ceiling, Air);
             if arch {
-                fill(column, ceiling + 1, ceiling + 1, rock.at(ceiling + 1));
+                fill(
+                    column,
+                    ceiling + 1,
+                    ceiling + 1,
+                    rock.lining(ceiling + 1, allow_ember),
+                );
             }
         }
     }
@@ -325,7 +334,7 @@ impl Excavation<'_> {
             }
             let realm = self.realm;
             let column = self.column(local);
-            rock.line(column, floor, ceiling + 2);
+            rock.line(column, floor, ceiling + 2, true);
             if edge <= 0.0 {
                 continue;
             }
@@ -354,6 +363,55 @@ impl Excavation<'_> {
                 fill(column, y - 1, y - 1, tread);
             }
             fill(column, y, y, material);
+        }
+    }
+
+    fn red_sill_trail(&mut self, stem: &[Station], fork: Station, chamber: Station) {
+        let first_turn = stem
+            .windows(2)
+            .find(|pair| pair[0].point[1] == pair[1].point[1])
+            .unwrap()[1]
+            .point[1];
+        let entry = stem[2].point[1];
+        let bend_lantern = first_turn - 3;
+        let last_lantern = chamber.point[1] + 5;
+        let middle = (bend_lantern - 4).max(last_lantern + 3);
+        let lantern_rows = [entry, entry - 4, bend_lantern, last_lantern];
+
+        for (i, station) in stem.iter().enumerate() {
+            let [x, z] = station.point;
+            let feet = station.feet;
+            let lantern = lantern_rows.contains(&z)
+                || (z == middle && bend_lantern - middle >= 3 && z != fork.point[1]);
+            let previous = i.checked_sub(1).map(|p| stem[p]);
+            let next = stem.get(i + 1);
+            let turn =
+                previous.is_some_and(|s| s.point[1] == z) || next.is_some_and(|s| s.point[1] == z);
+            let step = previous.is_some_and(|s| s.feet > feet)
+                && (z.rem_euclid(3) == 1 || z == chamber.point[1] + 2);
+            if z >= chamber.point[1] + 2 && (turn || step || z == first_turn - 1 || lantern) {
+                for local in clipped(self.origin, [x, z], [0; 2]) {
+                    fill(self.column(local), feet - 1, feet - 1, Block::Glaze);
+                }
+            }
+
+            // Set the lantern to the east of the landing, beyond both treads
+            // on a turning row. Hang the first bend's lantern farther down
+            // the stair so it stays ahead of the player through the turn.
+            if lantern && next.is_none_or(|s| s.point[1] != z) {
+                for local in clipped(self.origin, [x + 1, z], [0; 2]) {
+                    let column = self.column(local);
+                    let (mount, lamp) = if z == bend_lantern {
+                        let roof =
+                            feet + 5 + i32::from(!column[(feet + 5 - MIN_Y) as usize].solid());
+                        (roof, roof - 1)
+                    } else {
+                        (feet, feet + 1)
+                    };
+                    fill(column, mount, mount, Block::Glaze);
+                    fill(column, lamp, lamp, Block::Lamp);
+                }
+            }
         }
     }
 }
@@ -430,16 +488,20 @@ impl Strata {
         }
     }
 
-    fn line(&self, column: &mut [Block], floor: i32, high: i32) {
+    fn lining(&self, y: i32, allow_ember: bool) -> Block {
+        let rock = self.at(y);
+        if rock == Ember && !allow_ember {
+            Basalt
+        } else {
+            rock
+        }
+    }
+
+    fn line(&self, column: &mut [Block], floor: i32, high: i32, allow_ember: bool) {
         for y in (floor - 2).max(MIN_Y + 1)..=high.min(MAX_Y - 1) {
             let block = &mut column[(y - MIN_Y) as usize];
             if matches!(*block, Stone | Chalk | Slate | Clay | Basalt | Ember) {
-                let rock = self.at(y);
-                *block = if rock == Ember && y < floor + 2 {
-                    Basalt
-                } else {
-                    rock
-                };
+                *block = self.lining(y, allow_ember && y >= floor + 2);
             }
         }
     }
@@ -565,7 +627,7 @@ fn stamp_camp(cave: &mut Excavation<'_>) {
             cave.marker(stem[14], 2, 1, Block::Lamp);
             cave.marker(chamber, -3, 0, Block::Lamp);
         }
-        Realm::Cinderdeep => cave.marker(stem[0], -2, 3, Ember),
+        Realm::Cinderdeep => cave.red_sill_trail(&stem, fork, chamber),
         Realm::Skyreach => cave.marker(stem[0], -2, 1, Crystal),
     }
 }

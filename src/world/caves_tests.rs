@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use macroquad::prelude::{Vec3, Vec3Swizzles, vec3};
 
-use crate::player::{Movement, Player};
+use crate::player::{Movement, Player, raycast};
 
 use super::*;
 
@@ -154,6 +154,45 @@ fn scorching([x, y, z]: Pos, sample: impl Fn(Pos) -> Block) -> bool {
 
 fn center([x, y, z]: Pos) -> Vec3 {
     vec3(x as f32 + 0.5, y as f32, z as f32 + 0.5)
+}
+
+#[test]
+fn red_sill_beacon_and_treads_are_visible_across_the_first_turn() {
+    let terrain = camp(67_309, Realm::Cinderdeep);
+    let sample = |p| terrain.sample(p);
+    let bend_lamp = [3, 8, -24];
+    assert_eq!(sample(bend_lamp), Lamp);
+    assert_eq!(sample([3, 9, -24]), Glaze);
+    for feet in [
+        center([0, 9, -19]),
+        center([0, 7, -21]),
+        vec3(1.6875, 7.0, -20.5),
+    ] {
+        let eye = Player::new(feet).eye();
+        let towards_lamp = center(bend_lamp) + Vec3::Y * 0.5 - eye;
+        let hit = raycast(eye, towards_lamp, towards_lamp.length(), sample).unwrap();
+        assert_eq!(hit.block, bend_lamp, "{feet:?}");
+        assert!(hit.distance > 2.5, "lantern crowds the turn at {feet:?}");
+    }
+
+    // The turn is a blue landing that leads onto the lower blue tread.
+    for pos @ [x, y, z] in [[0, 7, -21], [1, 7, -21], [1, 6, -22], [6, -3, -32]] {
+        assert!(cave_walkable(pos, sample), "{pos:?}");
+        assert_eq!(sample([x, y - 1, z]), Glaze, "{pos:?}");
+    }
+    let eye = Player::new(vec3(1.6875, 7.0, -20.5)).eye();
+    let tread = [1, 5, -22];
+    let down = center(tread) + Vec3::Y * 0.5 - eye;
+    assert_eq!(
+        raycast(eye, down, down.length(), sample).unwrap().block,
+        tread
+    );
+
+    assert_eq!(sample([7, -1, -31]), Lamp);
+    assert!(cave_walkable([13, 0, -26], sample), "shelter floor");
+    assert!(sample([13, 7, -26]).opaque(), "shelter roof");
+    assert_eq!(sample([2, -10, -44]), Ember, "recessed fissure");
+    assert_eq!(sample([2, -9, -44]), Air);
 }
 
 fn traverse(a: Pos, b: Pos, player: &mut Player, sample: impl Fn(Pos) -> Block, realm: Realm) {

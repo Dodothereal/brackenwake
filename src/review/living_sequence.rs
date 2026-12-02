@@ -509,13 +509,18 @@ async fn walk_cave(
         film.frame(live, atlas, Movement::default(), None).await?;
     }
     live.game.player.yaw = chamber_view(live);
-    aim_for_lamp(live, &cave.waypoints)
+    let preferred_distance = if realm == Realm::Cinderdeep {
+        2.75
+    } else {
+        0.0
+    };
+    aim_for_lamp(live, &cave.waypoints, preferred_distance)
         .ok_or_else(|| format!("no clear lamp surface in {}", cave.name))?;
     let build_pitch = live.game.player.pitch;
     let build_yaw = live.game.player.yaw;
     let photo_yaw = build_yaw
         + if realm == Realm::Cinderdeep {
-            0.51
+            0.36
         } else {
             0.0
         };
@@ -643,8 +648,9 @@ async fn walk_cave(
     Ok(())
 }
 
-fn aim_for_lamp(live: &mut Live, path: &[Pos]) -> Option<Pos> {
+fn aim_for_lamp(live: &mut Live, path: &[Pos], preferred_distance: f32) -> Option<Pos> {
     let center = live.game.player.yaw;
+    let mut fallback = None;
     for offset in [0.0, -0.23, 0.23, -0.55, 0.55, -0.85, 0.85, -1.35, 1.35] {
         live.game.player.yaw = center + offset;
         for pitch in [-0.28, -0.33, -0.39, -0.48, -0.62, -0.80] {
@@ -657,11 +663,17 @@ fn aim_for_lamp(live: &mut Live, path: &[Pos]) -> Option<Pos> {
                     .iter()
                     .all(|&[x, _, z]| x != hit.adjacent[0] || z != hit.adjacent[2])
             {
-                return Some(hit.adjacent);
+                if hit.distance >= preferred_distance {
+                    return Some(hit.adjacent);
+                }
+                fallback.get_or_insert((live.game.player.yaw, pitch, hit.adjacent));
             }
         }
     }
-    None
+    let (yaw, pitch, lamp) = fallback?;
+    live.game.player.yaw = yaw;
+    live.game.player.pitch = pitch;
+    Some(lamp)
 }
 
 fn chamber_view(live: &Live) -> f32 {
