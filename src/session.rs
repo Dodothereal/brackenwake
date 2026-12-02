@@ -12,10 +12,12 @@ use crate::inventory::Inventory;
 use crate::player::{Hit, Player, raycast};
 use crate::storage::Cache;
 use crate::vitals::Vitals;
+use crate::workshop::{self, Facing, Machine, MachineKind};
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
+const WORKSHOP_PULSE_TICKS: u8 = 30;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Edit {
@@ -29,6 +31,13 @@ struct StoredCache {
     realm: Realm,
     pos: Pos,
     cache: Cache,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredMachine {
+    realm: Realm,
+    pos: Pos,
+    machine: Machine,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +58,10 @@ struct Save {
     equipment: Equipment,
     #[serde(default)]
     caches: Vec<StoredCache>,
+    #[serde(default)]
+    workshop: Vec<StoredMachine>,
+    #[serde(default)]
+    workshop_ticks: [u8; 3],
 }
 
 pub struct Terrain {
@@ -175,6 +188,8 @@ pub struct Expedition {
     pub vitals: Vitals,
     pub equipment: Equipment,
     caches: HashMap<(Realm, Pos), Cache>,
+    workshop: HashMap<Realm, BTreeMap<Pos, Machine>>,
+    workshop_ticks: [u8; 3],
 }
 
 impl Expedition {
@@ -188,17 +203,16 @@ impl Expedition {
             vitals: Vitals::default(),
             equipment: Equipment::default(),
             caches: HashMap::new(),
+            workshop: HashMap::new(),
+            workshop_ticks: [0; 3],
         }
     }
 
     fn arrival(terrain: &mut Terrain, waypost: bool) -> Player {
         let origin = world::spawn(terrain.seed, terrain.realm);
         let spawn = landing(terrain, origin).unwrap_or_else(|| {
-            // Reserve enough room to recover even after excavating the entire arrival site.
-            terrain.set([origin[0], origin[1] - 1, origin[2]], Block::Stone);
-            terrain.set(origin, Block::Air);
-            terrain.set([origin[0], origin[1] + 1, origin[2]], Block::Air);
-            origin
+            // An inaccessible camp can still be approached from above in survey flight.
+            [origin[0], world::MAX_Y, origin[2]]
         });
         let height = spawn[1];
         let mut player = Player::new(vec3(
@@ -206,6 +220,7 @@ impl Expedition {
             height as f32,
             spawn[2] as f32 + 0.5,
         ));
+        player.flying = height >= world::MAX_Y;
         player.pitch = match terrain.realm {
             Realm::Lowlands => -0.20,
             Realm::Cinderdeep => -0.06,
@@ -244,10 +259,24 @@ impl Expedition {
         {
             return Err("Empty the supply cache before dismantling it");
         }
+        let cells = self.workshop.get_mut(&self.terrain.realm);
+        if cells
+            .as_ref()
+            .and_then(|cells| cells.get(&hit.block))
+            .is_some_and(|machine| !machine.empty())
+        {
+            return Err("Empty the machine before dismantling it");
+        }
         if self.inventory.insert(block, 1) != 0 {
             return Err("Field kit is full");
         }
         self.caches.remove(&cache_key);
+        if let Some(cells) = cells {
+            cells.remove(&hit.block);
+            if cells.is_empty() {
+                self.workshop_ticks[self.terrain.realm as usize] = 0;
+            }
+        }
         self.terrain.set(hit.block, Block::Air);
         Ok(block)
     }
@@ -265,6 +294,27 @@ impl Expedition {
             .consume_selected()
             .ok_or("Belt pocket is empty")?;
         self.terrain.set(pos, block);
+        let realm = self.terrain.realm;
+        if block == Block::Cache {
+            self.caches.entry((realm, pos)).or_default();
+        } else if let Some(kind) = MachineKind::from_block(block) {
+            let view = self.player.direction();
+            let facing = if view.x.abs() > view.z.abs() {
+                if view.x < 0.0 {
+                    Facing::East
+                } else {
+                    Facing::West
+                }
+            } else if view.z < 0.0 {
+                Facing::South
+            } else {
+                Facing::North
+            };
+            self.workshop
+                .entry(realm)
+                .or_default()
+                .insert(pos, Machine::new(kind, facing));
+        }
         Ok(block)
     }
 
@@ -274,6 +324,61 @@ impl Expedition {
         }
         let cache = self.caches.entry((self.terrain.realm, pos)).or_default();
         Some((cache, &mut self.inventory))
+    }
+
+    pub fn machine_inventory(&mut self, pos: Pos) -> Option<(&mut Machine, &mut Inventory)> {
+        let machine = self.workshop.get_mut(&self.terrain.realm)?.get_mut(&pos)?;
+        Some((machine, &mut self.inventory))
+    }
+
+    pub fn nearby_machines(
+        &self,
+        center: Pos,
+        radius: i32,
+    ) -> impl Iterator<Item = (&Pos, &Machine)> {
+        let [x, y, z] = center;
+        self.workshop
+            .get(&self.terrain.realm)
+            .into_iter()
+            .flat_map(move |cells| {
+                cells.range([x - radius, i32::MIN, i32::MIN]..=[x + radius, i32::MAX, i32::MAX])
+            })
+            .filter(move |(pos, _)| (pos[1] - y).abs() <= radius && (pos[2] - z).abs() <= radius)
+    }
+
+    pub fn workshop_step(&mut self) {
+        let realm = self.terrain.realm;
+        if let Some(cells) = self
+            .workshop
+            .get_mut(&realm)
+            .filter(|cells| !cells.is_empty())
+        {
+            let ticks = &mut self.workshop_ticks[realm as usize];
+            *ticks += 1;
+            if *ticks == WORKSHOP_PULSE_TICKS {
+                *ticks = 0;
+                workshop::pulse(realm, cells, &mut self.caches);
+            }
+        }
+    }
+
+    pub fn workshop_phase(&self) -> f32 {
+        f32::from(self.workshop_ticks[self.terrain.realm as usize])
+            / f32::from(WORKSHOP_PULSE_TICKS)
+    }
+
+    fn stored_machines(&self) -> Vec<StoredMachine> {
+        Realm::ALL
+            .iter()
+            .filter_map(|&realm| Some((realm, self.workshop.get(&realm)?)))
+            .flat_map(|(realm, cells)| {
+                cells.iter().map(move |(&pos, machine)| StoredMachine {
+                    realm,
+                    pos,
+                    machine: machine.clone(),
+                })
+            })
+            .collect()
     }
 
     pub fn forge(&mut self, kind: ToolKind) -> bool {
@@ -328,6 +433,10 @@ impl Expedition {
             || !save.vitals.valid()
             || !save.equipment.valid()
             || save
+                .workshop_ticks
+                .iter()
+                .any(|&ticks| ticks >= WORKSHOP_PULSE_TICKS)
+            || save
                 .location
                 .iter()
                 .any(|v| !v.is_finite() || v.abs() > 8_000_000.0)
@@ -344,7 +453,14 @@ impl Expedition {
             return Err("the expedition contains invalid player, kit, or terrain data".into());
         }
         let mut terrain = Terrain::new(save.seed, save.realm);
+        let mut cache_blocks = Vec::new();
+        let mut machine_blocks = 0;
         for edit in save.edits {
+            if edit.block == Block::Cache {
+                cache_blocks.push((edit.realm, edit.pos));
+            } else if MachineKind::from_block(edit.block).is_some() {
+                machine_blocks += 1;
+            }
             let key = (edit.realm, world::region_at(edit.pos));
             if Arc::make_mut(terrain.edits.entry(key).or_default())
                 .insert(edit.pos, edit.block)
@@ -369,6 +485,30 @@ impl Expedition {
                 return Err("the expedition contains invalid supply cache data".into());
             }
         }
+        for cache in cache_blocks {
+            caches.entry(cache).or_default();
+        }
+        if save.workshop.len() != machine_blocks {
+            return Err("the workshop records do not match the terrain".into());
+        }
+        let mut workshop: HashMap<Realm, BTreeMap<Pos, Machine>> = HashMap::new();
+        for entry in save.workshop {
+            let at = (entry.realm, world::region_at(entry.pos));
+            if !entry.machine.valid()
+                || terrain
+                    .edits
+                    .get(&at)
+                    .and_then(|region| region.get(&entry.pos))
+                    != Some(&entry.machine.kind.block())
+                || workshop
+                    .entry(entry.realm)
+                    .or_default()
+                    .insert(entry.pos, entry.machine)
+                    .is_some()
+            {
+                return Err("the expedition contains invalid workshop data".into());
+            }
+        }
         let mut player = Player::new(Vec3::from_array(save.location));
         player.yaw = save.yaw;
         player.pitch = save.pitch;
@@ -380,6 +520,8 @@ impl Expedition {
             vitals: save.vitals,
             equipment: save.equipment,
             caches,
+            workshop,
+            workshop_ticks: save.workshop_ticks,
         })
     }
 
@@ -405,6 +547,8 @@ impl Expedition {
                     edits: self.terrain.edits(),
                     equipment: self.equipment.clone(),
                     caches: self.stored_caches(),
+                    workshop: self.stored_machines(),
+                    workshop_ticks: self.workshop_ticks,
                 },
             )?;
             writer.flush()?;
@@ -533,7 +677,13 @@ mod tests {
         let mut data: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         data["schema"] = 1.into();
-        for field in ["vitals", "equipment", "caches"] {
+        for field in [
+            "vitals",
+            "equipment",
+            "caches",
+            "workshop",
+            "workshop_ticks",
+        ] {
             data.as_object_mut().unwrap().remove(field);
         }
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
@@ -625,5 +775,88 @@ mod tests {
         assert_eq!(second.sample(pos), Block::Air);
         terrain.enter(Realm::Skyreach);
         assert_eq!(first.sample(pos), Block::Lamp);
+    }
+    #[test]
+    fn workshop_reload_restores_its_clock_and_compiles_empty_cache_endpoints() {
+        use crate::inventory::Stack;
+        use crate::workshop::Slot;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workshop.json");
+        let (source, runway, receiver) = ([15, 61, 8], [16, 61, 8], [17, 61, 8]);
+        let mut game = Expedition::new(DEFAULT_SEED);
+        for (pos, block) in [
+            (source, Block::Cache),
+            (runway, Block::Runway),
+            (receiver, Block::Cache),
+        ] {
+            game.inventory.slots[0] = Some(Stack { block, count: 1 });
+            game.build(Hit {
+                block: [pos[0], pos[1] - 1, pos[2]],
+                adjacent: pos,
+                distance: 0.0,
+            })
+            .unwrap();
+        }
+        let (machine, _) = game.machine_inventory(runway).unwrap();
+        machine.facing = Facing::West;
+        machine.filter = Some(Block::Clay);
+        game.cache_inventory(source).unwrap().0.slots[0] = Some(Stack {
+            block: Block::Clay,
+            count: 2,
+        });
+        for _ in 0..15 {
+            game.workshop_step();
+        }
+        game.save(&file).unwrap();
+
+        let mut loaded = Expedition::load(&file).unwrap();
+        assert_eq!(loaded.workshop_phase(), 0.5);
+        for _ in 0..15 {
+            loaded.workshop_step();
+        }
+        assert_eq!(
+            loaded
+                .machine_inventory(runway)
+                .unwrap()
+                .0
+                .stack(Slot::Output),
+            Some(Stack {
+                block: Block::Clay,
+                count: 1
+            })
+        );
+        assert!(
+            loaded
+                .mine(Hit {
+                    block: runway,
+                    adjacent: receiver,
+                    distance: 3.0
+                })
+                .is_err()
+        );
+
+        loaded.travel(Realm::Cinderdeep);
+        for _ in 0..120 {
+            loaded.workshop_step();
+        }
+        loaded.travel(Realm::Lowlands);
+        assert!(loaded.cache_inventory(receiver).unwrap().0.is_empty());
+        for _ in 0..30 {
+            loaded.workshop_step();
+        }
+        assert_eq!(
+            loaded.cache_inventory(receiver).unwrap().0.slots[0],
+            Some(Stack {
+                block: Block::Clay,
+                count: 1
+            })
+        );
+        loaded.save(&file).unwrap();
+
+        let mut missing: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        missing["workshop"] = serde_json::json!([]);
+        fs::write(&file, serde_json::to_vec(&missing).unwrap()).unwrap();
+        assert!(Expedition::load(&file).is_err());
     }
 }

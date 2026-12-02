@@ -399,7 +399,10 @@ fn draw_reticle(c: Canvas, target: Option<Block>) {
     if let Some(block) = target {
         let action = if block.is_waypost() {
             Some("[R] Travel")
-        } else if matches!(block, Block::Cache | Block::Trestle) {
+        } else if matches!(
+            block,
+            Block::Cache | Block::Trestle | Block::Runway | Block::Kiln
+        ) {
             Some("[T] Inspect")
         } else {
             None

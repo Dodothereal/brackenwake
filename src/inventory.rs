@@ -81,6 +81,22 @@ pub const RECIPES: &[Recipe] = &[
             count: 1,
         },
     },
+    Recipe {
+        name: "Build copper runways",
+        inputs: &[(Block::Boards, 2), (Block::Slate, 1)],
+        output: Stack {
+            block: Block::Runway,
+            count: 2,
+        },
+    },
+    Recipe {
+        name: "Assemble a draft kiln",
+        inputs: &[(Block::Stone, 4), (Block::Brick, 2), (Block::Lamp, 1)],
+        output: Stack {
+            block: Block::Kiln,
+            count: 1,
+        },
+    },
 ];
 
 impl Inventory {
@@ -234,7 +250,7 @@ fn stack_with_count(block: Block, count: u16) -> Option<Stack> {
     (count > 0).then_some(Stack { block, count })
 }
 
-fn insert_into(slots: &mut [Option<Stack>], block: Block, mut remaining: u16) -> u16 {
+pub(crate) fn insert_into(slots: &mut [Option<Stack>], block: Block, mut remaining: u16) -> u16 {
     if matches!(block, Block::Air | Block::Anchor) || remaining == 0 {
         return remaining;
     }

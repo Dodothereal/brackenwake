@@ -1,3 +1,7 @@
+mod workshop_sequence;
+
+pub use workshop_sequence::benchmark as benchmark_workshop;
+
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -15,7 +19,7 @@ use crate::{Live, Panel, SIM_STEP};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FPS: usize = 20;
-const FRAMES: usize = 520;
+const FRAMES: usize = workshop_sequence::END;
 const MARKS: &[(usize, &str)] = &[
     (3, "01-lowlands"),
     (70, "02-construction"),
@@ -28,6 +32,12 @@ const MARKS: &[(usize, &str)] = &[
     (417, "09-trestle"),
     (459, "10-supply-cache"),
     (486, "11-field-tool"),
+    (541, "12-workshop-gallery"),
+    (575, "13-kiln-controls"),
+    (650, "14-blocked-firing"),
+    (691, "15-runway-filter"),
+    (850, "16-workshop-delivery"),
+    (885, "17-fired-materials"),
 ];
 
 pub async fn record(
@@ -50,6 +60,7 @@ pub async fn record(
     let mut fixture = None;
     let mut cached_stone = 0;
     let tool = ToolKind::FieldAdze;
+    let mut workshop = workshop_sequence::Sequence::default();
     for frame in 0..FRAMES {
         let now = frame as f32 / FPS as f32;
         let problem = |why: &str| format!("frame {frame}: {why}");
@@ -325,6 +336,10 @@ pub async fn record(
             _ => {}
         }
 
+        if frame >= workshop_sequence::START {
+            fixture = workshop.frame(live, atlas, dir, &mut trace, frame, now)?;
+        }
+
         let movement = match frame {
             12..=26 => Movement {
                 forward: 0.64,
@@ -413,6 +428,14 @@ pub async fn record(
         trace,
         "{FRAMES},{},reload,tool durability and cache contents restored",
         live.game.terrain.realm.name()
+    )?;
+    workshop.verify(&mut loaded)?;
+    log(
+        &mut trace,
+        live,
+        FRAMES,
+        "workshop reload",
+        "stored and placed products and empty kiln verified in the final save",
     )?;
     trace.flush()?;
     if let Some(encoder) = encoder {

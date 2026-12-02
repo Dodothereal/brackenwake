@@ -11,6 +11,9 @@ mod session;
 mod storage;
 mod ui;
 mod vitals;
+mod workshop;
+mod workshop_art;
+mod workshop_ui;
 mod world;
 
 use std::fs;
@@ -42,6 +45,8 @@ const HELP: &str = "Brackenwake
   --benchmark PATH      Write timings for 720 warmed frames across the three realms
   --benchmark-route PATH
                         Measure terrain streaming during travel and traversal
+  --benchmark-workshop PATH
+                        Measure an operating cache, runway and kiln circuit
   --help                 Print these arguments";
 
 struct Options {
@@ -49,8 +54,13 @@ struct Options {
     save: PathBuf,
     capture: Option<PathBuf>,
     encoder: Option<PathBuf>,
-    benchmark: Option<PathBuf>,
-    benchmark_route: bool,
+    benchmark: Option<(Benchmark, PathBuf)>,
+}
+
+enum Benchmark {
+    Warmed,
+    Traversal,
+    Workshop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +68,7 @@ enum Panel {
     FieldKit,
     Cache(Pos),
     Trestle(Pos),
+    Machine(Pos, Block),
 }
 
 fn options() -> Result<Option<Options>, String> {
@@ -68,7 +79,6 @@ fn options() -> Result<Option<Options>, String> {
         capture: None,
         encoder: None,
         benchmark: None,
-        benchmark_route: false,
     };
     while let Some(flag) = args.next() {
         let Some(flag) = flag.to_str() else {
@@ -89,12 +99,16 @@ fn options() -> Result<Option<Options>, String> {
             "--save" => options.save = value()?.into(),
             "--capture" => options.capture = Some(value()?.into()),
             "--encoder" => options.encoder = Some(value()?.into()),
-            "--benchmark" | "--benchmark-route" => {
+            "--benchmark" | "--benchmark-route" | "--benchmark-workshop" => {
                 if options.benchmark.is_some() {
                     return Err("select one benchmarking mode".into());
                 }
-                options.benchmark = Some(value()?.into());
-                options.benchmark_route = flag == "--benchmark-route";
+                let mode = match flag {
+                    "--benchmark-route" => Benchmark::Traversal,
+                    "--benchmark-workshop" => Benchmark::Workshop,
+                    _ => Benchmark::Warmed,
+                };
+                options.benchmark = Some((mode, value()?.into()));
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -187,11 +201,11 @@ async fn run(game: Expedition, settings: Options) {
         }
         return;
     }
-    if let Some(path) = settings.benchmark {
-        let report = if settings.benchmark_route {
-            review::benchmark_route(&mut state, &atlas, &path).await
-        } else {
-            review::benchmark(&mut state, &atlas, &path).await
+    if let Some((mode, path)) = settings.benchmark {
+        let report = match mode {
+            Benchmark::Warmed => review::benchmark(&mut state, &atlas, &path).await,
+            Benchmark::Traversal => review::benchmark_route(&mut state, &atlas, &path).await,
+            Benchmark::Workshop => review::benchmark_workshop(&mut state, &atlas, &path).await,
         };
         if let Err(error) = report {
             eprintln!("Benchmark failed: {error}");
@@ -350,7 +364,7 @@ async fn run(game: Expedition, settings: Options) {
         }
         if panel.is_some_and(|panel| !state.panel_in_range(panel)) {
             panel = None;
-            state.notify("Outpost fixture is out of reach", elapsed);
+            state.notify("Fixture is out of reach", elapsed);
         }
         state.draw(
             &atlas,
@@ -531,6 +545,7 @@ impl Live {
             chip.center += chip.velocity * dt;
         }
         self.chips.retain(|c| c.age < 0.5);
+        self.game.workshop_step();
     }
 
     fn recover(&mut self, time: f32) {
@@ -593,6 +608,7 @@ impl Live {
         match self.game.terrain.sample(hit.block) {
             Block::Cache => Some(Panel::Cache(hit.block)),
             Block::Trestle => Some(Panel::Trestle(hit.block)),
+            block @ (Block::Runway | Block::Kiln) => Some(Panel::Machine(hit.block, block)),
             _ => None,
         }
     }
@@ -602,6 +618,7 @@ impl Live {
             Panel::FieldKit => return true,
             Panel::Cache(pos) => (pos, Block::Cache),
             Panel::Trestle(pos) => (pos, Block::Trestle),
+            Panel::Machine(pos, block) => (pos, block),
         };
         let center = Vec3::from_array(pos.map(|v| v as f32 + 0.5));
         center.distance_squared(self.game.player.eye()) <= (REACH + 0.6).powi(2)
@@ -614,6 +631,11 @@ impl Live {
             Panel::Cache(pos) => {
                 if let Some((cache, kit)) = self.game.cache_inventory(pos) {
                     cache_ui::draw(kit, cache, atlas);
+                }
+            }
+            Panel::Machine(pos, _) => {
+                if let Some((machine, kit)) = self.game.machine_inventory(pos) {
+                    workshop_ui::draw(machine, kit, atlas);
                 }
             }
             Panel::Trestle(_) => {
@@ -720,6 +742,16 @@ impl Live {
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
         self.fauna.draw(now);
+        let phase = self.game.workshop_phase();
+        let coords = self.game.player.position.floor().as_ivec3().to_array();
+        for (&pos, machine) in self
+            .game
+            .nearby_machines(coords, 27)
+            .filter(|(pos, _)| self.renderer.has_current_mesh(**pos))
+            .take(72)
+        {
+            workshop_art::draw(pos, machine, now, phase, atlas);
+        }
         if let Some(hit) = hit {
             Renderer::outline(hit.block, now);
         }

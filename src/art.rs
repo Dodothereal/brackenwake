@@ -5,16 +5,24 @@ const TILE: usize = 32;
 const GUTTER: usize = 2;
 const CELL: usize = TILE + GUTTER * 2;
 const COLUMNS: usize = 8;
-const GRASS_SIDE: usize = Block::ALL.len();
+const GRASS_SIDE: usize = Block::Trestle as usize + 1;
 const LOG_END: usize = GRASS_SIDE + 1;
 const WATER_SIDE: usize = LOG_END + 1;
 const LAMP_CAP: usize = WATER_SIDE + 1;
 const GATE_CAP: usize = LAMP_CAP + 1;
 const CACHE_CAP: usize = GATE_CAP + 1;
 const TRESTLE_TOP: usize = CACHE_CAP + 1;
-const FACE_COUNT: usize = TRESTLE_TOP + 1;
-const WIDTH: usize = COLUMNS * CELL;
-const HEIGHT: usize = FACE_COUNT.div_ceil(COLUMNS) * CELL;
+const RUNWAY_SIDE: usize = TRESTLE_TOP + 1;
+const RUNWAY_CAP: usize = RUNWAY_SIDE + 1;
+const KILN_SIDE: usize = RUNWAY_CAP + 1;
+const KILN_CAP: usize = KILN_SIDE + 1;
+const GLAZE: usize = KILN_CAP + 1;
+const CINDER_BRICK: usize = GLAZE + 1;
+// Double each legacy texel horizontally to keep its UVs and nearest sampling.
+// The six Workshop tiles fit two to a cell in the three unused legacy cells.
+const WIDTH: usize = COLUMNS * CELL * 2;
+const HEIGHT: usize = RUNWAY_SIDE.div_ceil(COLUMNS) * CELL;
+const _: () = assert!((RUNWAY_SIDE + CINDER_BRICK + 1) * CELL * CELL <= WIDTH * HEIGHT);
 
 pub struct Atlas {
     pub texture: Texture2D,
@@ -30,9 +38,9 @@ impl Atlas {
 
     pub fn face_uv(block: Block, normal: [i32; 3]) -> [Vec2; 4] {
         // Nearest sampling sees the same color on either side of the tile edge.
-        let (x, y) = tile_origin(face_tile(block, normal[1]));
+        let TileRegion { x, y, stride } = tile_region(face_tile(block, normal[1]));
         let left = x as f32 / WIDTH as f32;
-        let right = (x + TILE) as f32 / WIDTH as f32;
+        let right = (x + TILE * stride) as f32 / WIDTH as f32;
         let top = y as f32 / HEIGHT as f32;
         let bottom = (y + TILE) as f32 / HEIGHT as f32;
         [
@@ -41,6 +49,12 @@ impl Atlas {
             vec2(right, bottom),
             vec2(left, bottom),
         ]
+    }
+
+    pub(crate) fn solid_uv() -> Vec2 {
+        // A white texel at the outer corner of the unused Air cell lets the
+        // colored machine details batch with the textured item payload.
+        vec2(0.5 / WIDTH as f32, 0.5 / HEIGHT as f32)
     }
 
     pub fn icon(&self, block: Block, center: Vec2, size: f32) {
@@ -52,7 +66,7 @@ impl Atlas {
             Block::Grass | Block::Water | Block::Log => 1,
             _ => 0,
         };
-        let (x, y) = tile_origin(face_tile(block, icon_face));
+        let TileRegion { x, y, stride } = tile_region(face_tile(block, icon_face));
         draw_texture_ex(
             &self.texture,
             center.x - size * 0.5,
@@ -60,7 +74,12 @@ impl Atlas {
             WHITE,
             DrawTextureParams {
                 dest_size: Some(Vec2::splat(size)),
-                source: Some(Rect::new(x as f32, y as f32, TILE as f32, TILE as f32)),
+                source: Some(Rect::new(
+                    x as f32,
+                    y as f32,
+                    (TILE * stride) as f32,
+                    TILE as f32,
+                )),
                 ..Default::default()
             },
         );
@@ -77,67 +96,104 @@ fn face_tile(block: Block, normal_y: i32) -> usize {
         (Block::Gate, -1 | 1) => GATE_CAP,
         (Block::Cache, -1 | 1) => CACHE_CAP,
         (Block::Trestle, -1 | 1) => TRESTLE_TOP,
-        (block, _) => block as usize,
+        (Block::Runway, -1 | 1) => RUNWAY_CAP,
+        (Block::Kiln, -1 | 1) => KILN_CAP,
+        (block, _) => base_tile(block),
     }
 }
 
-fn tile_origin(tile: usize) -> (usize, usize) {
-    (
-        tile % COLUMNS * CELL + GUTTER,
-        tile / COLUMNS * CELL + GUTTER,
-    )
+fn base_tile(block: Block) -> usize {
+    match block {
+        Block::Runway => RUNWAY_SIDE,
+        Block::Kiln => KILN_SIDE,
+        Block::Glaze => GLAZE,
+        Block::CinderBrick => CINDER_BRICK,
+        _ => block as usize,
+    }
+}
+
+struct TileRegion {
+    x: usize,
+    y: usize,
+    stride: usize,
+}
+
+fn tile_region(tile: usize) -> TileRegion {
+    let (slot, stride) = if tile < RUNWAY_SIDE {
+        (tile, 2)
+    } else {
+        (tile + RUNWAY_SIDE, 1)
+    };
+    let cell_width = CELL * stride;
+    let columns = WIDTH / cell_width;
+    TileRegion {
+        x: slot % columns * cell_width + GUTTER * stride,
+        y: slot / columns * CELL + GUTTER,
+        stride,
+    }
 }
 
 fn paint_atlas() -> Vec<u8> {
     let mut pixels = vec![0; WIDTH * HEIGHT * 4];
     let turf = turf();
     let soil = soil();
-    for tile in 1..FACE_COUNT {
-        let face = match tile {
-            GRASS_SIDE => grass_bank(&turf, &soil),
-            LOG_END => endgrain(),
-            WATER_SIDE => water(false),
-            LAMP_CAP => lamp(true),
-            GATE_CAP => gate(true),
-            CACHE_CAP => outpost(false, true),
-            TRESTLE_TOP => outpost(true, true),
-            _ => match Block::ALL[tile] {
-                Block::Grass => turf.clone(),
-                Block::Dirt => soil.clone(),
-                Block::Stone => stone(),
-                Block::Sand => sand(),
-                Block::Water => water(true),
-                Block::Log => bark(),
-                Block::Leaves => canopy(),
-                Block::Clay => clay(),
-                Block::Basalt => basalt(false),
-                Block::Ember => basalt(true),
-                Block::Chalk => chalk(),
-                Block::Bloom => bloom(),
-                Block::Crystal => crystal(),
-                Block::Boards => boards(),
-                Block::Brick => brick(),
-                Block::Lamp => lamp(false),
-                Block::Slate => slate(),
-                Block::Gate => gate(false),
-                Block::Anchor => anchor(),
-                Block::Cache => outpost(false, false),
-                Block::Trestle => outpost(true, false),
-                Block::Air => unreachable!(),
-            },
+    for block in Block::ALL {
+        let face = match block {
+            Block::Air => continue,
+            Block::Grass => turf.clone(),
+            Block::Dirt => soil.clone(),
+            Block::Stone => stone(),
+            Block::Sand => sand(),
+            Block::Water => water(true),
+            Block::Log => bark(),
+            Block::Leaves => canopy(),
+            Block::Clay => clay(),
+            Block::Basalt => basalt(false),
+            Block::Ember => basalt(true),
+            Block::Chalk => chalk(),
+            Block::Bloom => bloom(),
+            Block::Crystal => crystal(),
+            Block::Boards => boards(),
+            Block::Brick => brick(),
+            Block::Lamp => lamp(false),
+            Block::Slate => slate(),
+            Block::Gate => gate(false),
+            Block::Anchor => anchor(),
+            Block::Cache => outpost(false, false),
+            Block::Trestle => outpost(true, false),
+            Block::Runway => runway(false),
+            Block::Kiln => kiln_shell(false),
+            Block::Glaze => blue_glaze(),
+            Block::CinderBrick => cinder_brick(),
         };
-        let (origin_x, origin_y) = tile_origin(tile);
-        for y in 0..CELL {
-            for x in 0..CELL {
-                let px = x.saturating_sub(GUTTER).min(TILE - 1);
-                let py = y.saturating_sub(GUTTER).min(TILE - 1);
-                let offset = ((origin_y + y - GUTTER) * WIDTH + origin_x + x - GUTTER) * 4;
-                pixels[offset..offset + 3].copy_from_slice(&face.pigment[py][px]);
-                pixels[offset + 3] = 255;
-            }
+        write_tile(&mut pixels, base_tile(block), &face);
+    }
+    write_tile(&mut pixels, GRASS_SIDE, &grass_bank(&turf, &soil));
+    write_tile(&mut pixels, LOG_END, &endgrain());
+    write_tile(&mut pixels, WATER_SIDE, &water(false));
+    write_tile(&mut pixels, LAMP_CAP, &lamp(true));
+    write_tile(&mut pixels, GATE_CAP, &gate(true));
+    write_tile(&mut pixels, CACHE_CAP, &outpost(false, true));
+    write_tile(&mut pixels, TRESTLE_TOP, &outpost(true, true));
+    write_tile(&mut pixels, RUNWAY_CAP, &runway(true));
+    write_tile(&mut pixels, KILN_CAP, &kiln_shell(true));
+    pixels[..4].fill(255);
+    pixels
+}
+
+fn write_tile(pixels: &mut [u8], tile: usize, face: &Tile) {
+    let TileRegion { x, y, stride } = tile_region(tile);
+    let origin_x = x - GUTTER * stride;
+    let origin_y = y - GUTTER;
+    for y in 0..CELL {
+        for x in 0..CELL * stride {
+            let px = (x / stride).saturating_sub(GUTTER).min(TILE - 1);
+            let py = y.saturating_sub(GUTTER).min(TILE - 1);
+            let offset = ((origin_y + y) * WIDTH + origin_x + x) * 4;
+            pixels[offset..offset + 3].copy_from_slice(&face.pigment[py][px]);
+            pixels[offset + 3] = 255;
         }
     }
-    pixels
 }
 
 type Ink = [u8; 3];
@@ -1210,6 +1266,204 @@ fn outpost(work: bool, top: bool) -> Tile {
         }
     }
     tile
+}
+
+fn runway(cap: bool) -> Tile {
+    let copper = [[53, 38, 42], [113, 64, 51], [169, 99, 62], [222, 155, 91]];
+    let enamel = [[24, 37, 45], [38, 61, 65], [58, 95, 92], [106, 143, 125]];
+    let mut tile = Tile::new(|x, y| {
+        let edge = if cap {
+            x.min(y).min(31.0 - x).min(31.0 - y)
+        } else {
+            y.min(31.0 - y)
+        };
+        let hammer = pigment(x, y, 179);
+        match edge as i32 {
+            0 => ramp(&copper, 0.18 + hammer * 0.30),
+            1 => ramp(&copper, 0.74 + hammer * 0.25),
+            2..=4 => ramp(&copper, 0.37 + hammer * 0.43),
+            5 => ramp(&copper, 0.10 + hammer * 0.15),
+            _ => ramp(&enamel, 0.20 + hammer * 0.47),
+        }
+    });
+    let dark = [33, 40, 45];
+    let brass = [214, 159, 92];
+    if cap {
+        // The cap is quarter-turn symmetric. The raised track gives it a direction.
+        let octagon = [
+            (7., 11.),
+            (11., 7.),
+            (20., 7.),
+            (24., 11.),
+            (24., 20.),
+            (20., 24.),
+            (11., 24.),
+            (7., 20.),
+        ];
+        tile.shape(&octagon, dark, 0.85);
+        for (x, y, dx, dy) in [
+            (7., 7., 3., 0.),
+            (24., 7., 0., 3.),
+            (24., 24., -3., 0.),
+            (7., 24., 0., -3.),
+        ] {
+            tile.stroke(&[(x, y), (x + dx, y + dy)], 0.52, [107, 151, 129], 0.82);
+        }
+    } else {
+        for (x, lean) in [(5., 1.), (26., -1.)] {
+            let brace = [
+                (x, 6.),
+                (x + lean * 6., 13.),
+                (x + lean * 6., 18.),
+                (x, 25.),
+            ];
+            tile.stroke(&brace, 2.2, dark, 0.96);
+            tile.stroke(&brace, 1.15, [156, 95, 64], 0.91);
+            tile.stroke(&brace[..2], 0.58, brass, 0.85);
+        }
+        for y in [12., 15., 18.] {
+            tile.stroke(&[(13., y), (18., y)], 0.62, dark, 1.0);
+            tile.over(13, y as i32 + 1, [113, 160, 139], 0.77);
+        }
+    }
+    let fasteners = if cap { [3, 28] } else { [8, 23] };
+    for x in fasteners {
+        for y in [3, 28] {
+            tile.over(x + 1, y + 1, [61, 38, 41], 0.95);
+            tile.over(x, y, brass, 0.94);
+        }
+    }
+    tile
+}
+
+fn kiln_shell(cap: bool) -> Tile {
+    let fireclay = [
+        [65, 45, 50],
+        [125, 78, 64],
+        [176, 120, 87],
+        [218, 172, 119],
+        [239, 203, 151],
+    ];
+    let teal = [[30, 45, 49], [44, 75, 74], [68, 109, 101], [118, 151, 127]];
+    let mut tile = Tile::new(|x, y| {
+        let flecks = pigment(x, y, 193);
+        let (u, v) = ((x - 15.5).abs(), (y - 15.5).abs());
+        let ring = u.max(v).max((u + v) * 0.70);
+        if cap {
+            let (palette, value) = match ring as i32 {
+                0..=3 => (&fireclay[..], 0.55),
+                4..=6 => (&teal[..], 0.08),
+                7 => (&fireclay[..], 0.25),
+                8 => (&fireclay[..], 0.69),
+                9..=11 => (&teal[..], 0.31),
+                12 => (&fireclay[..], 0.43),
+                15.. => (&fireclay[..], 0.18),
+                _ => (&fireclay[..], 0.62),
+            };
+            return ramp(palette, value + flecks * 0.34 - (y - 15.5) * 0.005);
+        }
+        let edge = x.min(31.0 - x);
+        match y as i32 {
+            0 | 30..=31 => ramp(&fireclay, 0.19 + flecks * 0.30),
+            1 | 25 => ramp(&fireclay, 0.66 + flecks * 0.32),
+            3..=5 | 26..=29 => ramp(&teal, 0.25 + flecks * 0.51),
+            6 | 24 => ramp(&fireclay, 0.32 + flecks * 0.33),
+            _ => {
+                let edge_shade = if edge < 1.0 {
+                    -0.24
+                } else if edge < 2.0 {
+                    0.13
+                } else {
+                    0.0
+                };
+                ramp(&fireclay, 0.43 + flecks * 0.45 + edge_shade)
+            }
+        }
+    });
+    if cap {
+        for &(x, y) in &[(15.5, 6.), (25., 15.5), (15.5, 25.), (6., 15.5)] {
+            tile.stroke(&[(x, y), (x + 0.1, y)], 1.4, [38, 45, 48], 0.90);
+            tile.over(x as i32, y as i32 + 1, [133, 163, 128], 0.86);
+        }
+    } else {
+        for x in [4., 27.] {
+            tile.stroke(&[(x, 9.), (x, 22.)], 0.67, [107, 66, 55], 0.66);
+            tile.stroke(&[(x + 1., 10.), (x + 1., 21.)], 0.51, [239, 193, 139], 0.64);
+        }
+        tile.stroke(
+            &[(8., 21.), (11., 23.), (20., 23.), (23., 21.)],
+            0.61,
+            [91, 63, 54],
+            0.52,
+        );
+    }
+    tile
+}
+
+fn blue_glaze() -> Tile {
+    Tile::new(|x, y| {
+        let (warp, weft) = (x + y + 4.0, x - y + 4.0);
+        let (u, v) = (warp.rem_euclid(16.0), weft.rem_euclid(16.0));
+        let crossing = ((warp / 16.0).floor() as i32 + (weft / 16.0).floor() as i32) % 2 == 0;
+        let flecks = pigment(x, y, 207);
+        let diagonal = match (u < 10.0, v < 10.0) {
+            (true, true) => crossing,
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => return ramp(&[[22, 38, 54], [38, 60, 75], [61, 82, 91]], flecks),
+        };
+        let (rib, under) = if diagonal { (u, v) } else { (v, u) };
+        let enamel = if diagonal {
+            [[26, 58, 85], [35, 91, 119], [63, 135, 153], [147, 195, 188]]
+        } else {
+            [[32, 46, 78], [47, 76, 120], [78, 115, 151], [156, 180, 191]]
+        };
+        let bevel = match rib as i32 {
+            0 => -0.28,
+            1 => 0.28,
+            2 => 0.19,
+            8.. => -0.22,
+            _ => 0.0,
+        };
+        let shadow = if (10.0..12.0).contains(&under) {
+            0.17
+        } else {
+            0.0
+        };
+        ramp(&enamel, 0.41 + flecks * 0.28 + bevel - shadow)
+    })
+}
+
+fn cinder_brick() -> Tile {
+    Tile::new(|x, y| {
+        let course = (y as i32 / 8) % 4;
+        let shifted = x as i32 + [0, 7, 0, 7][course as usize];
+        let (u, v) = (shifted % 16, y as i32 % 8);
+        let speckle = pigment(x, y, 223);
+        if u == 0 || v == 0 || (v == 7 && (u == 1 || u == 15)) {
+            return ramp(&[[25, 28, 34], [39, 39, 45], [57, 48, 47]], speckle);
+        }
+        let bevel = if v == 1 || u == 1 {
+            0.24
+        } else if v == 7 || u == 15 {
+            -0.26
+        } else {
+            0.0
+        };
+        let patina = grain((shifted / 16) % 2, course, 227);
+        let pit = grain(x as i32, y as i32, 229);
+        let wear = if pit > 0.96 { 0.19 } else { -0.07 * pit };
+        ramp(
+            &[
+                [37, 34, 41],
+                [63, 48, 48],
+                [95, 65, 54],
+                [131, 91, 62],
+                [168, 122, 76],
+            ],
+            0.21 + speckle * 0.33 + patina * 0.19 + bevel + wear,
+        )
+    })
 }
 
 fn anchor() -> Tile {

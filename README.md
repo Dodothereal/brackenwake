@@ -27,7 +27,7 @@ cargo run --release --locked -- --seed 67309 --save saves/river-study.json
 | E | Open or close Field Kit |
 | Click, right click, Shift-click in Field Kit | Pick up or move stacks, split or place one, transfer between belt and pack |
 | F, Space, C | Toggle survey flight, rise, descend |
-| T, Q | Inspect a cache or trestle, draw or stow a fitted tool |
+| T, Q | Inspect a fixture, draw or stow a fitted tool |
 | R, Shift-R | Travel forward or backward through the realms while aiming at a Waypost |
 | Escape | Close Field Kit or release pointer |
 | Ctrl/Cmd-S, F2, F3 | Save, take a screenshot, toggle performance metrics |
@@ -37,6 +37,10 @@ Collect a **log** in the Lowlands. In **Field Kit**, make a Waypost from the log
 In Fieldlife, deep water drains breath, long falls and ember seams can hurt, and resting under a dry roof restores condition. Survey flight helps you inspect difficult sites. Camp Wayposts are permanent landmarks.
 
 In Outpost, build a **Supply Cache** to store materials and an **Outpost Trestle** to fit durable field tools. Aim at either fixture and press **T**. The Field Adze speeds up timber and brush. The Rift Pick excels at hard stone and crystal.
+
+In Workshop, a **Copper Runway** pulls one item per pulse from a cache behind it. Runways take machine deliveries from either side or the rear and send them out the front. Aim at a runway and press **T** to set its heading or restrict incoming cargo to a block from your belt or held stack.
+
+A **Draft Kiln** fires clay into Brick, sand into Blue Glaze, or basalt into Cinder Brick. Place fuel in its fuel pocket or supply it through a runway. Every batch takes one Log, Boards, or Ember and produces two blocks. Position a runway or cache at the kiln's front to collect its output. The kiln keeps blocked output in its pocket and resumes when the circuit can accept it. Buffers, directions, filters, and firing progress persist. Machines advance in the current realm while the expedition runs, including when a circuit is beyond the view distance.
 
 ## Project
 

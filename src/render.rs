@@ -427,6 +427,11 @@ impl Renderer {
         );
     }
 
+    pub fn has_current_mesh(&self, pos: Pos) -> bool {
+        let region = world::region_at(pos);
+        self.meshes.contains_key(&region) && !self.dirty.contains(&region)
+    }
+
     pub fn chunk_count(&self) -> usize {
         self.meshes.len()
     }
