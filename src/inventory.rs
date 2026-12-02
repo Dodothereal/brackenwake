@@ -199,6 +199,27 @@ impl Inventory {
         }
     }
 
+    pub fn swap_with_belt(&mut self, slot: usize, belt_slot: usize) {
+        if slot < SLOTS && belt_slot < BELT {
+            self.slots.swap(slot, belt_slot);
+        }
+    }
+
+    /// Gather matching materials in pocket order without disturbing other stacks.
+    pub fn collect_held(&mut self) {
+        let Some(held) = self.cursor else {
+            return;
+        };
+        for slot in &mut self.slots {
+            if slot.is_some_and(|stack| stack.block == held.block) {
+                move_stack(slot, std::slice::from_mut(&mut self.cursor));
+            }
+            if self.cursor.is_some_and(|stack| stack.count == MAX_STACK) {
+                break;
+            }
+        }
+    }
+
     /// Craft one batch using the inventory slots for both ingredients and output.
     pub fn craft(&mut self, recipe: &Recipe) -> bool {
         self.craft_quantity(recipe, 1).is_some()
@@ -473,6 +494,27 @@ mod tests {
         assert_eq!(inventory.slots[2], stack(Block::Stone, MAX_STACK));
         assert_eq!(inventory.slots[1], stack(Block::Stone, 4));
         assert_eq!(inventory.cursor, stack(Block::Stone, 6));
+    }
+
+    #[test]
+    fn belt_swaps_and_matching_collection_preserve_selection_and_overflow() {
+        let mut inventory = empty();
+        inventory.selected = 3;
+        inventory.cursor = stack(Block::Boards, 8);
+        inventory.slots[3] = stack(Block::Stone, 12);
+        inventory.slots[BELT] = stack(Block::Boards, 26);
+        inventory.slots[BELT + 2] = stack(Block::Boards, 44);
+        inventory.swap_with_belt(BELT, 3);
+        inventory.swap_with_belt(SLOTS, 3);
+        inventory.swap_with_belt(BELT, BELT);
+        assert_eq!(inventory.selected(), stack(Block::Boards, 26));
+        assert_eq!(inventory.slots[BELT], stack(Block::Stone, 12));
+
+        inventory.collect_held();
+        assert_eq!(inventory.cursor, stack(Block::Boards, MAX_STACK));
+        assert_eq!(inventory.selected(), None);
+        assert_eq!(inventory.slots[BELT + 2], stack(Block::Boards, 14));
+        assert_eq!(inventory.slots[BELT], stack(Block::Stone, 12));
     }
 
     #[test]

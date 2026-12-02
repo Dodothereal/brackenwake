@@ -468,8 +468,8 @@ fn axis(positive: KeyCode, negative: KeyCode) -> f32 {
     (i32::from(is_key_down(positive)) - i32::from(is_key_down(negative))) as f32
 }
 
-fn select_belt(game: &mut Expedition) {
-    let numbers = [
+fn pressed_belt_slot() -> Option<usize> {
+    [
         KeyCode::Key1,
         KeyCode::Key2,
         KeyCode::Key3,
@@ -478,8 +478,13 @@ fn select_belt(game: &mut Expedition) {
         KeyCode::Key6,
         KeyCode::Key7,
         KeyCode::Key8,
-    ];
-    if let Some(i) = numbers.into_iter().position(is_key_pressed) {
+    ]
+    .into_iter()
+    .position(is_key_pressed)
+}
+
+fn select_belt(game: &mut Expedition) {
+    if let Some(i) = pressed_belt_slot() {
         game.inventory.selected = i;
     }
     let direction = mouse_wheel().1.signum();

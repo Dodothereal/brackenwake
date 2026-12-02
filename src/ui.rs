@@ -513,16 +513,18 @@ impl CraftNotice {
 #[derive(Clone, Copy)]
 struct PocketDrag {
     button: MouseButton,
+    collect: bool,
     pockets: [usize; SLOTS],
     count: usize,
 }
 
 impl PocketDrag {
-    fn new(button: MouseButton, index: usize) -> Self {
+    fn new(button: MouseButton, index: usize, collect: bool) -> Self {
         let mut pockets = [0; SLOTS];
         pockets[0] = index;
         Self {
             button,
+            collect,
             pockets,
             count: 1,
         }
@@ -549,19 +551,25 @@ impl PocketDrag {
             };
             inventory.spread(self.visits(), mode);
         } else if current == Some(self.pockets[0]) {
-            inventory.click(self.pockets[0], single);
+            if self.collect {
+                inventory.collect_held();
+            } else {
+                inventory.click(self.pockets[0], single);
+            }
         }
     }
 }
 
 thread_local! {
     static POCKET_DRAG: Cell<Option<PocketDrag>> = const { Cell::new(None) };
+    static RECENT_PICKUP: Cell<Option<(usize, f64)>> = const { Cell::new(None) };
     static RECIPE_SCROLL: Cell<usize> = const { Cell::new(0) };
     static CRAFT_NOTICE: Cell<Option<(CraftNotice, f64)>> = const { Cell::new(None) };
 }
 
 pub fn reset_field_kit_pointer() {
     POCKET_DRAG.set(None);
+    RECENT_PICKUP.set(None);
 }
 
 fn update_pocket_drag(inventory: &mut Inventory, hovered: Option<usize>) -> bool {
@@ -640,8 +648,16 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
 
     let mut feedback = None;
     if !update_pocket_drag(inventory, hovered_slot) {
+        let recent = if left || right {
+            RECENT_PICKUP.take()
+        } else {
+            None
+        };
         if let Some(index) = hovered_slot {
-            if (left || right) && shift {
+            if let Some(belt_slot) = crate::pressed_belt_slot() {
+                inventory.swap_with_belt(index, belt_slot);
+                RECENT_PICKUP.set(None);
+            } else if (left || right) && shift {
                 inventory.quick_move(index);
             } else if left || right {
                 let button = if left {
@@ -649,10 +665,20 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
                 } else {
                     MouseButton::Right
                 };
+                let collect = left
+                    && recent
+                        .is_some_and(|(source, when)| source == index && get_time() - when <= 0.32);
                 if inventory.cursor.is_some() && is_mouse_button_down(button) {
-                    POCKET_DRAG.set(Some(PocketDrag::new(button, index)));
+                    POCKET_DRAG.set(Some(PocketDrag::new(button, index, collect)));
+                } else if collect {
+                    inventory.collect_held();
                 } else {
+                    let pickup =
+                        left && inventory.cursor.is_none() && inventory.slots[index].is_some();
                     inventory.click(index, button == MouseButton::Right);
+                    if pickup {
+                        RECENT_PICKUP.set(Some((index, get_time())));
+                    }
                 }
             }
         } else if let Some((_, recipe)) = hovered_recipe.filter(|_| left) {
@@ -753,7 +779,7 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
     c.line(559.0, 87.0, 559.0, 489.0, RULE);
     c.line(559.0, 87.0, 559.0, 103.0, AMBER);
     c.text("BELT", SLOTS_X, 104.0, 18, AMBER);
-    c.right("1-8  /  QUICK ACCESS", 547.0, 104.0, 14, MUTED);
+    c.right("HOVER + 1-8 TO SWAP", 547.0, 104.0, 14, MUTED);
 
     let used = inventory.slots[BELT..].iter().flatten().count();
     c.line(SLOTS_X, 187.0, 547.0, 187.0, RULE);
@@ -771,10 +797,11 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
     c.rect(Rect::new(9.0, 495.0, 982.0, 44.0), WELL);
     c.line(9.0, 495.0, 991.0, 495.0, BRASS);
     let next = shortcut(c, 27.0, 507.0, "LMB", "Pick up / Place");
-    let next = shortcut(c, next + 25.0, 507.0, "RMB", "Split / Place one");
-    let next = shortcut(c, next + 25.0, 507.0, "Shift+Click", "Belt / Pack transfer");
+    let next = shortcut(c, next + 18.0, 507.0, "RMB", "Split / Place one");
+    let next = shortcut(c, next + 18.0, 507.0, "Shift+Click", "Move belt / pack");
     if inventory.cursor.is_some() {
-        shortcut(c, next + 22.0, 507.0, "Drag", "Spread");
+        let next = shortcut(c, next + 18.0, 507.0, "Drag", "Spread");
+        shortcut(c, next + 17.0, 507.0, "Double click", "Gather stacks");
     }
     if RECIPES.len() > VISIBLE_RECIPES {
         shortcut(c, 850.0, 507.0, "Wheel", "Recipes");
