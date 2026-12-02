@@ -33,7 +33,7 @@ use crate::inventory::BELT;
 use crate::player::{Hit, Movement, raycast};
 use crate::render::{Renderer, SceneLight};
 use crate::session::{DEFAULT_SEED, Expedition};
-use crate::ui::{Hud, SurveyBearing};
+use crate::ui::{Hud, SurveyBearing, SurveyCue};
 use crate::vitals::{Exposure, VitalEvent};
 use crate::weather_art::WeatherArt;
 use crate::world::{Block, Pos, Realm};
@@ -774,7 +774,7 @@ impl Live {
         let entrance = center(cave.entrance);
         let surveyed = self.game.cave_surveyed();
         let mut target = entrance;
-        let mut cue = surveyed.then_some("SURVEYED");
+        let mut cue = surveyed.then_some(SurveyCue::Surveyed);
         if location.z < entrance.z - 0.35
             && let Some((index, nearest)) =
                 cave.waypoints.iter().enumerate().min_by(|(_, a), (_, b)| {
@@ -785,10 +785,10 @@ impl Live {
             && location.distance_squared(center(*nearest)) < 2.4_f32.powi(2)
         {
             let next = if surveyed {
-                cue = Some("EXIT");
+                cue = Some(SurveyCue::Exit);
                 index.saturating_sub(1)
             } else {
-                cue = Some("DESCEND");
+                cue = Some(SurveyCue::Descend);
                 (index + 1).min(cave.waypoints.len() - 1)
             };
             target = center(cave.waypoints[next]);

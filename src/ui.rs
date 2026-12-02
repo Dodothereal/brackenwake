@@ -24,7 +24,35 @@ pub struct SurveyBearing {
     pub name: &'static str,
     pub heading: f32,
     pub distance: u32,
-    pub cue: Option<&'static str>,
+    pub cue: Option<SurveyCue>,
+}
+
+#[derive(Clone, Copy)]
+pub enum SurveyCue {
+    Surveyed,
+    Descend,
+    Exit,
+}
+
+impl SurveyCue {
+    fn label(self, bearing: f32, distance: u32) -> &'static str {
+        if matches!(self, Self::Descend | Self::Exit) && distance <= 3 {
+            if bearing.abs() >= 155.0 {
+                return "TURN BACK";
+            }
+            if bearing > 52.0 {
+                return "TURN RIGHT";
+            }
+            if bearing < -52.0 {
+                return "TURN LEFT";
+            }
+        }
+        match self {
+            Self::Surveyed => "SURVEYED",
+            Self::Descend => "DESCEND",
+            Self::Exit => "EXIT",
+        }
+    }
 }
 
 pub struct Hud<'a> {
@@ -244,10 +272,11 @@ fn draw_navigation(c: Canvas, realm: Realm, yaw: f32, survey: Option<SurveyBeari
         }
         c.line(12.0, 121.0, 312.0, 121.0, RULE);
         c.diamond(24.0, 136.0, 3.5, AMBER);
-        c.fit(survey.name, 36.0, 141.0, 16, 164.0, PARCHMENT);
+        let name_width = if survey.cue.is_some() { 147.0 } else { 205.0 };
+        c.fit(survey.name, 36.0, 141.0, 16, name_width, PARCHMENT);
         let distance = format!("{} m", survey.distance);
         if let Some(cue) = survey.cue {
-            c.right(cue, 258.0, 141.0, 13, TEAL);
+            c.right(cue.label(local, survey.distance), 258.0, 141.0, 13, TEAL);
         }
         c.right(&distance, 307.0, 141.0, 15, AMBER);
     }
