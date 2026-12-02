@@ -18,3 +18,5 @@ Reproduce the Fieldlife run with `cargo run --release --locked -- --benchmark .r
 Outpost v0.3.1 meshes an immutable voxel and edit snapshot on a bounded worker. The render thread installs at most two streamed results per frame and ignores stale work after travel, eviction, or edits. The chunks touched by a block edit swap together to keep seam occlusion consistent. Culling uses the camera frustum.
 
 Run `cargo run --release --locked -- --benchmark-route .review/route-timings.csv` for 720 frame samples that include three arrivals and active traversal. The CSV separates time spent preparing and installing terrain on the render thread from drawing and the frame interval. It also records the number of resident meshes. Use both benchmark modes and compare repeated passes on the same display and hardware.
+
+On arrival, the first four terrain meshes cover the current chunk, forward view, and nearest side of the chunk seam before rendering. The remaining terrain streams in on the worker.

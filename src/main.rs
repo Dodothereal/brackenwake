@@ -200,7 +200,7 @@ async fn run(game: Expedition, settings: Options) {
         return;
     }
     let path = settings.save;
-    state.stream(&atlas, 4);
+    state.prime_view(&atlas);
     prevent_quit();
     show_mouse(true);
     let mut elapsed = 0.0;
@@ -341,7 +341,7 @@ async fn run(game: Expedition, settings: Options) {
                 state.interact(true, elapsed);
             }
             if is_key_pressed(KeyCode::R) && state.travel(elapsed, input.sprint) {
-                state.stream(&atlas, 2);
+                state.prime_view(&atlas);
             }
         }
 
@@ -486,6 +486,11 @@ impl Live {
             budget,
             true,
         );
+    }
+
+    fn prime_view(&mut self, atlas: &Atlas) {
+        self.renderer
+            .prime_view(&mut self.game.terrain, atlas, &self.game.player);
     }
 
     fn stream_interactive(&mut self, atlas: &Atlas) {

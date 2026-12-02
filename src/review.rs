@@ -704,7 +704,7 @@ pub async fn benchmark_route(live: &mut Live, atlas: &Atlas, path: &Path) -> Res
             let start_stream = Instant::now();
             if frame == 0 {
                 live.arrive(realm, time);
-                live.stream(atlas, 2);
+                live.prime_view(atlas);
                 live.game.player.flying = true;
             }
             live.stream_interactive(atlas);

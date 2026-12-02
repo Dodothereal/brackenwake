@@ -321,6 +321,18 @@ impl Renderer {
         }
     }
 
+    pub fn prime_view(&mut self, terrain: &mut Terrain, atlas: &Atlas, player: &Player) {
+        let first = arrival_regions(player.position, player.direction());
+        self.center = first[0];
+        let texture = atlas.texture.raw_miniquad_id();
+        for region in first {
+            if !self.meshes.contains_key(&region) {
+                let meshes = build_meshes(&terrain.mesh_area(region), region);
+                self.install(region, meshes, texture);
+            }
+        }
+    }
+
     pub fn stream(
         &mut self,
         terrain: &mut Terrain,
@@ -499,6 +511,30 @@ fn rgb(c: Color) -> Vec3 {
 
 pub fn region_distance(a: Region, b: Region) -> i32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
+}
+
+fn arrival_regions(position: Vec3, direction: Vec3) -> [Region; 4] {
+    let center = world::region_at(position.floor().as_ivec3().to_array());
+    let forward = if direction.x.abs() > direction.z.abs() {
+        [if direction.x > 0.0 { 1 } else { -1 }, 0]
+    } else {
+        [0, if direction.z > 0.0 { 1 } else { -1 }]
+    };
+    let edge = world::SIDE as f32;
+    let local_center = (Vec2::from_array(center.map(|n| n as f32)) + 0.5) * edge;
+    let near = position.xz() - local_center;
+    let flank = Vec2::new(forward[1] as f32, -forward[0] as f32);
+    let toward_edge = if near.dot(flank) < 0.0 { -1 } else { 1 };
+    let side = [forward[1] * toward_edge, -forward[0] * toward_edge];
+    [
+        center,
+        [center[0] + forward[0], center[1] + forward[1]],
+        [center[0] + side[0], center[1] + side[1]],
+        [
+            center[0] + forward[0] + side[0],
+            center[1] + forward[1] + side[1],
+        ],
+    ]
 }
 
 fn region_in_view(region: Region, projection: Mat4) -> bool {
@@ -801,5 +837,17 @@ mod tests {
         assert!(region_in_view([0, 2], projection));
         assert!(!region_in_view([0, -2], projection));
         assert!(!region_in_view([6, 0], projection));
+    }
+
+    #[test]
+    fn arrival_prepares_forward_terrain_on_the_near_side_of_the_seam() {
+        assert_eq!(
+            arrival_regions(vec3(0.5, 23.0, 0.5), Vec3::Z),
+            [[0, 0], [0, 1], [-1, 0], [-1, 1]],
+        );
+        assert_eq!(
+            arrival_regions(vec3(-0.5, 23.0, 30.5), Vec3::NEG_X),
+            [[-1, 1], [-2, 1], [-1, 2], [-2, 2]],
+        );
     }
 }
