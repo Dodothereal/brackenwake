@@ -19,7 +19,7 @@ use crate::world::{self, Block, Pos, Realm, Region};
 
 mod lighting;
 
-use lighting::{LIGHT_REACH, LightField, emission};
+use lighting::{LIGHT_REACH, LightField, LightProbes, MAX_LIGHT, emission};
 
 pub const VIEW: i32 = 4;
 const REBUILD_MARGIN: i32 = VIEW + 2;
@@ -164,6 +164,32 @@ impl Drop for ResidentMesh {
     }
 }
 
+struct BuiltRegion {
+    geometry: Vec<Mesh>,
+    probes: LightProbes,
+}
+
+struct ResidentRegion {
+    geometry: Vec<ResidentMesh>,
+    probes: LightProbes,
+}
+
+const SHADOW_AMBIENT: Vec3 = vec3(0.18, 0.195, 0.23);
+const WARM_TINT: Vec3 = vec3(1.17, 0.84, 0.48);
+const COOL_TINT: Vec3 = vec3(0.45, 0.86, 1.15);
+
+#[derive(Clone, Copy)]
+pub struct SceneLight {
+    pub daylight: Light,
+    pub weather: Weather,
+    pub carried_lamp: bool,
+}
+
+pub fn carried_lamp_light(distance: f32) -> Vec3 {
+    let light = (1.0 - distance / 8.5).clamp(0.0, 1.0);
+    WARM_TINT * (1.05 * light * light)
+}
+
 #[repr(C)]
 struct TerrainUniforms {
     projection: [f32; 16],
@@ -171,7 +197,9 @@ struct TerrainUniforms {
     fog: [f32; 3],
     time: f32,
     ambient: [f32; 3],
+    shadow_ambient: [f32; 3],
     fog_band: [f32; 2],
+    carried_lamp: f32,
 }
 
 struct MeshJob {
@@ -182,7 +210,7 @@ struct MeshJob {
 
 struct MeshResult {
     id: u64,
-    chunks: Vec<(Region, Vec<Mesh>)>,
+    chunks: Vec<(Region, BuiltRegion)>,
 }
 
 struct EditBatch {
@@ -246,7 +274,7 @@ impl Drop for MeshWorker {
 }
 
 pub struct Renderer {
-    meshes: HashMap<Region, Vec<ResidentMesh>>,
+    meshes: HashMap<Region, ResidentRegion>,
     dirty: HashSet<Region>,
     edited: HashSet<Region>,
     edit_batch: Option<EditBatch>,
@@ -278,7 +306,9 @@ impl Renderer {
                             UniformDesc::new("Fog", UniformType::Float3),
                             UniformDesc::new("Time", UniformType::Float1),
                             UniformDesc::new("Ambient", UniformType::Float3),
+                            UniformDesc::new("ShadowAmbient", UniformType::Float3),
                             UniformDesc::new("FogBand", UniformType::Float2),
+                            UniformDesc::new("CarriedLamp", UniformType::Float1),
                         ],
                     },
                 },
@@ -370,10 +400,36 @@ impl Renderer {
         let first = arrival_regions(player.position, player.direction());
         self.center = first[0];
         let texture = atlas.texture.raw_miniquad_id();
-        for region in first {
-            if !self.meshes.contains_key(&region) {
-                self.rebuild(terrain, region, texture);
-            }
+        let areas: Vec<_> = first
+            .into_iter()
+            .filter(|region| !self.meshes.contains_key(region))
+            .map(|region| (region, terrain.mesh_area(region)))
+            .collect();
+        let mut areas = areas.into_iter();
+        let Some((center, area)) = areas.next() else {
+            return;
+        };
+        let field = self.sync_field.get_or_insert_with(LightField::new);
+        let chunks = thread::scope(|scope| {
+            let jobs: Vec<_> = areas
+                .map(|(region, area)| {
+                    scope.spawn(move || {
+                        let mut field = LightField::new();
+                        (region, build_meshes(&area, region, &mut field))
+                    })
+                })
+                .collect();
+            let first = (center, build_meshes(&area, center, field));
+            std::iter::once(first)
+                .chain(
+                    jobs.into_iter()
+                        .map(|job| job.join().expect("arrival tile mesher failed")),
+                )
+                .collect::<Vec<_>>()
+        });
+        // Keep all four initial meshes ready for the first frame after travel.
+        for (region, chunk) in chunks {
+            self.install(region, chunk, texture);
         }
     }
 
@@ -533,14 +589,32 @@ impl Renderer {
         }
     }
 
-    fn install(&mut self, region: Region, meshes: Vec<Mesh>, texture: mq::TextureId) {
+    fn install(&mut self, region: Region, chunk: BuiltRegion, texture: mq::TextureId) {
         self.meshes.insert(
             region,
-            meshes
-                .iter()
-                .map(|mesh| ResidentMesh::upload(mesh, texture))
-                .collect(),
+            ResidentRegion {
+                probes: chunk.probes,
+                geometry: chunk
+                    .geometry
+                    .iter()
+                    .map(|mesh| ResidentMesh::upload(mesh, texture))
+                    .collect(),
+            },
         );
+    }
+
+    fn light_at(&self, point: Vec3) -> Vec3 {
+        sample_lighting(point, |pos| {
+            self.meshes.get(&world::region_at(pos))?.probes.at(pos)
+        })
+    }
+
+    pub fn ambient_at(&self, point: Vec3, ambient: Vec3) -> Vec3 {
+        let local = self.light_at(point);
+        let sky = SHADOW_AMBIENT.lerp(ambient, local.x);
+        let warm = WARM_TINT * local.y;
+        let cool = COOL_TINT * local.z;
+        sky.max(warm.max(cool) + 0.25 * warm.min(cool))
     }
 
     pub fn has_current_mesh(&self, pos: Pos) -> bool {
@@ -556,16 +630,24 @@ impl Renderer {
         &self,
         player: &Player,
         realm: Realm,
-        light: Light,
-        weather: Weather,
+        scene: SceneLight,
         time: f32,
         bob: f32,
     ) -> (Frustum, Vec3) {
+        let SceneLight {
+            daylight: light,
+            weather,
+            carried_lamp,
+        } = scene;
         let (mut a, ambient) = graded_atmosphere(realm, light);
         let ambient = weather_grade(&mut a, ambient, weather);
         let fog_band = vec2(24.0, 76.0).lerp(vec2(13.0, 53.0), weather.density);
         let direction = player.direction();
         let eye = player.eye() + Vec3::Y * bob;
+        let observer_sky = self.light_at(eye).x;
+        let exposure = ((observer_sky - 0.10) / 0.46).clamp(0.0, 1.0);
+        let haze = vec3(0.029, 0.035, 0.050)
+            .lerp(rgb(a.horizon), exposure * exposure * (3.0 - 2.0 * exposure));
         let fov = 69.0f32.to_radians();
         let half_fov = (fov * 0.5).tan();
         let horizontal_scale = half_fov * screen_width() / screen_height();
@@ -620,14 +702,16 @@ impl Renderer {
         gl.apply_uniforms(UniformsSource::table(&TerrainUniforms {
             projection: projection.to_cols_array(),
             eye: eye.to_array(),
-            fog: rgb(a.horizon).to_array(),
+            fog: haze.to_array(),
             time,
             ambient: ambient.to_array(),
+            shadow_ambient: SHADOW_AMBIENT.to_array(),
             fog_band: fog_band.to_array(),
+            carried_lamp: f32::from(u8::from(carried_lamp)),
         }));
-        for (&p, meshes) in &self.meshes {
+        for (&p, chunk) in &self.meshes {
             if region_distance(p, self.center) <= VIEW && frustum.region(p) {
-                for mesh in meshes {
+                for mesh in &chunk.geometry {
                     mesh.draw(gl);
                 }
             }
@@ -798,59 +882,54 @@ fn affected_regions([x, y, z]: Pos) -> impl Iterator<Item = Region> {
     })
 }
 
-fn build_meshes(area: &MeshArea, region: Region, field: &mut LightField) -> Vec<Mesh> {
-    field.relight(|pos| area.sample(pos));
-    mesh_field(region, field)
+fn build_meshes(area: &MeshArea, region: Region, field: &mut LightField) -> BuiltRegion {
+    field.relight_columns(|x, z| area.read_column(x, z));
+    BuiltRegion {
+        geometry: mesh_field(region, field),
+        probes: field.probes(),
+    }
 }
 
 fn build_batch(
     areas: &[(Region, MeshArea)],
     field: &mut LightField,
     cancelled: impl Fn() -> bool,
-) -> Vec<(Region, Vec<Mesh>)> {
-    if cancelled() {
-        return Vec::new();
-    }
-    if let [(region, area)] = areas {
-        return vec![(*region, build_meshes(area, *region, field))];
-    }
-
-    // Adjacent mesh snapshots overlap. Sample each tile once per edit batch,
-    // including the edit overrides, then reuse it in each bounded light solve.
-    const HEIGHT: usize = (world::MAX_Y - world::MIN_Y) as usize;
-    let mut samples = HashMap::<Region, Vec<Block>>::new();
-    let offsets: [Region; 9] = std::array::from_fn(|i| [i as i32 % 3 - 1, i as i32 / 3 - 1]);
+) -> Vec<(Region, BuiltRegion)> {
     areas
         .iter()
         .take_while(|_| !cancelled())
-        .map(|&(region, ref area)| {
-            let [rx, rz] = region;
-            let regions = offsets.map(|[dx, dz]| [rx + dx, rz + dz]);
-            for ([dx, dz], region) in offsets.into_iter().zip(regions) {
-                samples.entry(region).or_insert_with(|| {
-                    let mut tile =
-                        Vec::with_capacity(world::SIDE as usize * world::SIDE as usize * HEIGHT);
-                    for z in dz * world::SIDE..(dz + 1) * world::SIDE {
-                        for x in dx * world::SIDE..(dx + 1) * world::SIDE {
-                            for y in world::MIN_Y..world::MAX_Y {
-                                tile.push(area.sample([x, y, z]));
-                            }
-                        }
-                    }
-                    tile
-                });
-            }
-            let tiles = regions.map(|region| &samples[&region]);
-            field.relight(|[x, y, z]| {
-                let dx = x.div_euclid(world::SIDE);
-                let dz = z.div_euclid(world::SIDE);
-                let tile = tiles[((dz + 1) * 3 + dx + 1) as usize];
-                let column = z.rem_euclid(world::SIDE) * world::SIDE + x.rem_euclid(world::SIDE);
-                tile[column as usize * HEIGHT + (y - world::MIN_Y) as usize]
-            });
-            (region, mesh_field(region, field))
-        })
+        .map(|(region, area)| (*region, build_meshes(area, *region, field)))
         .collect()
+}
+
+fn sample_lighting(point: Vec3, mut fetch: impl FnMut(Pos) -> Option<[u8; 3]>) -> Vec3 {
+    if !point.is_finite() || point.y >= world::MAX_Y as f32 + 0.5 {
+        return Vec3::X;
+    }
+    let shifted = point - Vec3::splat(0.5);
+    let origin = shifted.floor();
+    let fraction = shifted - origin;
+    let base = origin.as_ivec3();
+    let mut total = Vec3::ZERO;
+    let mut weight = 0.0;
+    for z in 0..=1 {
+        for x in 0..=1 {
+            for y in 0..=1 {
+                let offset = ivec3(x, y, z);
+                if let Some(levels) = fetch((base + offset).to_array()) {
+                    let dist = (fraction - offset.as_vec3()).abs();
+                    let contribution = (1.0 - dist.x) * (1.0 - dist.y) * (1.0 - dist.z);
+                    total += Vec3::from_array(levels.map(f32::from)) * contribution;
+                    weight += contribution;
+                }
+            }
+        }
+    }
+    if weight <= 0.0001 {
+        return Vec3::X;
+    }
+    let light = total / (f32::from(MAX_LIGHT) * weight);
+    light * light
 }
 
 fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
@@ -988,7 +1067,9 @@ uniform vec3 Eye;
 uniform vec3 Fog;
 uniform float Time;
 uniform vec3 Ambient;
+uniform vec3 ShadowAmbient;
 uniform vec2 FogBand;
+uniform float CarriedLamp;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
@@ -1004,7 +1085,7 @@ void main() {
         ink *= 1.02 + 0.12 * sin(Time * 2.0 + world.x * 0.73 + world.z * 0.61);
     }
     float sky = light.y;
-    vec3 grade = mix(vec3(0.12, 0.135, 0.17), Ambient, sky);
+    vec3 grade = mix(ShadowAmbient, Ambient, sky);
     vec3 warm = light.z * vec3(1.17, 0.84, 0.48);
     vec3 cool = light.w * vec3(0.45, 0.86, 1.15);
     vec3 local = max(warm, cool) + 0.25 * min(warm, cool);
@@ -1012,11 +1093,14 @@ void main() {
     if (material > 1.5) {
         grade = mix(grade, vec3(1.0), 0.82);
     }
-    ink *= grade;
     float d = distance(world, Eye);
+    if (CarriedLamp > 0.5) {
+        float near_lamp = max(0.0, 1.0 - d / 8.5);
+        grade = max(grade, 1.05 * near_lamp * near_lamp * vec3(1.17, 0.84, 0.48));
+    }
+    ink *= grade;
     float fog = smoothstep(FogBand.x, FogBand.y, d);
-    vec3 haze = mix(vec3(0.023, 0.030, 0.045), Fog, sky);
-    gl_FragColor = vec4(mix(ink, haze, fog * 0.99), 1.0);
+    gl_FragColor = vec4(mix(ink, Fog, fog * 0.99), 1.0);
 }
 "#;
 
@@ -1108,6 +1192,21 @@ void main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actor_light_interpolates_across_seams_without_sampling_opaque_voxels() {
+        let across = sample_lighting(vec3(0.0, 7.5, 0.5), |[x, _, _]| {
+            Some(if x < 0 { [0, 15, 0] } else { [0, 0, 15] })
+        });
+        assert!(across.abs_diff_eq(vec3(0.0, 0.25, 0.25), 0.00001));
+
+        let beside_wall = sample_lighting(vec3(0.0, 7.5, 0.5), |[x, _, _]| {
+            (x < 0).then_some([2, 9, 0])
+        });
+        assert!(beside_wall.abs_diff_eq(vec3(4.0, 81.0, 0.0) / 225.0, 0.00001));
+        assert_eq!(carried_lamp_light(9.0), Vec3::ZERO);
+        assert!(carried_lamp_light(2.0).x > carried_lamp_light(5.0).x);
+    }
 
     #[test]
     fn hidden_interfaces_are_removed_but_land_meets_water_and_air() {

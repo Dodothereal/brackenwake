@@ -24,7 +24,7 @@ pub struct SurveyBearing {
     pub name: &'static str,
     pub heading: f32,
     pub distance: u32,
-    pub surveyed: bool,
+    pub cue: Option<&'static str>,
 }
 
 pub struct Hud<'a> {
@@ -246,8 +246,8 @@ fn draw_navigation(c: Canvas, realm: Realm, yaw: f32, survey: Option<SurveyBeari
         c.diamond(24.0, 136.0, 3.5, AMBER);
         c.fit(survey.name, 36.0, 141.0, 16, 164.0, PARCHMENT);
         let distance = format!("{} m", survey.distance);
-        if survey.surveyed {
-            c.right("SURVEYED", 258.0, 141.0, 13, TEAL);
+        if let Some(cue) = survey.cue {
+            c.right(cue, 258.0, 141.0, 13, TEAL);
         }
         c.right(&distance, 307.0, 141.0, 15, AMBER);
     }

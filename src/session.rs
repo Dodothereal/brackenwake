@@ -84,6 +84,28 @@ pub struct MeshArea {
 }
 
 impl MeshArea {
+    pub fn read_column(&self, x: i32, z: i32) -> [Block; world::HEIGHT] {
+        let dx = x.div_euclid(world::SIDE);
+        let dz = z.div_euclid(world::SIDE);
+        let index = ((dz + 1) * 3 + dx + 1) as usize;
+        let mut column =
+            *self.tiles[index].column_blocks(x.rem_euclid(world::SIDE), z.rem_euclid(world::SIDE));
+        if let Some(changes) = &self.changes[index] {
+            for (layer, block) in column.iter_mut().enumerate() {
+                let pos = [
+                    self.origin[0] + x,
+                    world::MIN_Y + layer as i32,
+                    self.origin[1] + z,
+                ];
+                if let Some(&edited) = changes.get(&pos) {
+                    *block = edited;
+                }
+            }
+        }
+        column
+    }
+
+    #[cfg(test)]
     pub fn sample(&self, local: Pos) -> Block {
         let [x, y, z] = local;
         let dx = x.div_euclid(world::SIDE);

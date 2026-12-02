@@ -15,7 +15,7 @@ use crate::session::Expedition;
 use crate::world::{self, Block, Pos, Realm};
 use crate::{Live, SIM_HZ, SIM_STEP};
 
-use super::{Encoder, FPS, Result, aim, aim_at_ground, log};
+use super::{Encoder, FPS, Result, aim, log};
 
 fn storm_peak(realm: Realm, seed: u64) -> Result<u64> {
     let peak = (90..1_350)
@@ -409,6 +409,15 @@ async fn walk_cave(
         }
     }
 
+    let carried = live.game.inventory.slots[..BELT]
+        .iter()
+        .position(|slot| slot.is_some_and(|stack| stack.block == Block::Lamp))
+        .ok_or("the field belt has no lamp")?;
+    let stowed = live.game.inventory.slots[..BELT]
+        .iter()
+        .position(|slot| slot.is_none_or(|stack| stack.block != Block::Lamp))
+        .ok_or("the field belt has no way to stow the lamp")?;
+    live.game.inventory.selected = stowed;
     live.notify(
         format!("{} / follow the compass from camp", cave.name),
         film.time(),
@@ -440,8 +449,26 @@ async fn walk_cave(
         )
         .await?;
     }
-    for &pos in cave.waypoints.iter().skip(1) {
+    if realm == Realm::Cinderdeep {
+        live.game.inventory.selected = carried;
+        live.notify("Carried lamp / light for the descent", film.time());
+        film.note(
+            live,
+            "carry a lamp",
+            "the equipped lamp lights the path through Red Sill",
+        )?;
+    }
+    for (step, &pos) in cave.waypoints.iter().enumerate().skip(1) {
         walk_to(film, live, atlas, cave.name, pos).await?;
+        if realm == Realm::Cinderdeep && step == 11 {
+            film.frame(
+                live,
+                atlas,
+                Movement::default(),
+                Some("20-red-sill-carried-lamp"),
+            )
+            .await?;
+        }
     }
     if !live.game.cave_surveyed() || live.game.player.flying {
         return Err(format!("{} was not surveyed on foot", cave.name).into());
@@ -452,21 +479,25 @@ async fn walk_cave(
         "grounded visit persisted independently for this realm",
     )?;
 
-    live.game.player.yaw = chamber_view(live);
-    let selected = live.game.inventory.slots[..BELT]
-        .iter()
-        .position(|slot| slot.is_some_and(|stack| stack.block == Block::Lamp))
-        .ok_or("the field belt has no lamp")?;
-    live.game.inventory.selected = selected;
-    if aim_at_ground(live, false).is_none() {
-        return Err(format!("no valid lamp surface in {}", cave.name).into());
+    live.game.inventory.selected = stowed;
+    // The last waypoint may have been reached during a descent. Give normal
+    // gravity time to settle before selecting a face for the matched photos.
+    for _ in 0..8 {
+        film.frame(live, atlas, Movement::default(), None).await?;
     }
-    let lamp = live
-        .hit()
-        .ok_or("a selected lamp surface disappeared")?
-        .adjacent;
+    live.game.player.yaw = chamber_view(live);
+    aim_for_lamp(live, &cave.waypoints)
+        .ok_or_else(|| format!("no clear lamp surface in {}", cave.name))?;
     let build_pitch = live.game.player.pitch;
-    live.game.player.pitch = -0.07;
+    let build_yaw = live.game.player.yaw;
+    let photo_yaw = build_yaw
+        + if realm == Realm::Cinderdeep {
+            0.51
+        } else {
+            0.0
+        };
+    live.game.player.yaw = photo_yaw;
+    live.game.player.pitch = -0.20;
     for frame in 0..28 {
         film.frame(
             live,
@@ -476,11 +507,23 @@ async fn walk_cave(
         )
         .await?;
     }
+    live.game.player.yaw = build_yaw;
     live.game.player.pitch = build_pitch;
+    live.game.inventory.selected = carried;
+    let lamp = live.hit().ok_or("lost the planned lamp surface")?.adjacent;
+    if cave
+        .waypoints
+        .iter()
+        .any(|&[x, _, z]| x == lamp[0] && z == lamp[2])
+    {
+        return Err("the planned lamp would obstruct the walking route".into());
+    }
     if live.interact(true, film.time()) != Some(Block::Lamp) {
         return Err(format!("a normal build action failed in {}", cave.name).into());
     }
-    live.game.player.pitch = -0.07;
+    live.game.inventory.selected = stowed;
+    live.game.player.yaw = photo_yaw;
+    live.game.player.pitch = -0.20;
     film.note(
         live,
         "place a lamp",
@@ -547,6 +590,23 @@ async fn walk_cave(
             "return to camp",
             "walked back from the reopened chamber with no flight",
         )?;
+        let surface = film.folder.join("cave-skyreach-surface.json");
+        live.game.save(&surface)?;
+        let reopened = Expedition::load(&surface)?;
+        if reopened.player.flying
+            || !reopened.cave_surveyed()
+            || !reopened
+                .player
+                .position
+                .abs_diff_eq(live.game.player.position, 0.00001)
+        {
+            return Err("the surfaced Skyreach checkpoint did not reopen at camp".into());
+        }
+        film.note(
+            live,
+            "surface checkpoint",
+            "saved at camp and reopened with the cave survey intact",
+        )?;
         for frame in 0..27 {
             film.frame(
                 live,
@@ -558,6 +618,27 @@ async fn walk_cave(
         }
     }
     Ok(())
+}
+
+fn aim_for_lamp(live: &mut Live, path: &[Pos]) -> Option<Pos> {
+    let center = live.game.player.yaw;
+    for offset in [0.0, -0.23, 0.23, -0.55, 0.55, -0.85, 0.85, -1.35, 1.35] {
+        live.game.player.yaw = center + offset;
+        for pitch in [-0.28, -0.33, -0.39, -0.48, -0.62, -0.80] {
+            live.game.player.pitch = pitch;
+            if let Some(hit) = live.hit()
+                && hit.block[1] + 1 == hit.adjacent[1]
+                && live.game.terrain.sample(hit.adjacent) == Block::Air
+                && !live.game.player.intersects_voxel(hit.adjacent)
+                && path
+                    .iter()
+                    .all(|&[x, _, z]| x != hit.adjacent[0] || z != hit.adjacent[2])
+            {
+                return Some(hit.adjacent);
+            }
+        }
+    }
+    None
 }
 
 fn chamber_view(live: &Live) -> f32 {

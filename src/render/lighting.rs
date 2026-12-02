@@ -1,4 +1,4 @@
-use crate::world::{Block, MAX_Y, MIN_Y, Pos, SIDE};
+use crate::world::{self, Block, MAX_Y, MIN_Y, Pos, SIDE};
 
 pub(super) const MAX_LIGHT: u8 = 15;
 pub(super) const LIGHT_REACH: i32 = MAX_LIGHT as i32 - 1;
@@ -87,6 +87,32 @@ struct SkyColumn {
     lowest_light: usize,
 }
 
+/// One still-mounted chunk's three four-bit light levels. The high bit marks
+/// opaque voxels so an actor cannot interpolate light stored inside a wall.
+pub(super) struct LightProbes {
+    voxels: Box<[u16]>,
+}
+
+impl LightProbes {
+    pub(super) fn at(&self, [x, y, z]: Pos) -> Option<[u8; 3]> {
+        if y >= MAX_Y {
+            return Some([MAX_LIGHT, 0, 0]);
+        }
+        if y < MIN_Y {
+            return None;
+        }
+        let x = x.rem_euclid(SIDE) as usize;
+        let z = z.rem_euclid(SIDE) as usize;
+        let i = (z * SIDE as usize + x) * world::HEIGHT + (y - MIN_Y) as usize;
+        let bits = self.voxels[i];
+        (bits & 0x8000 == 0).then_some([
+            (bits & 15) as u8,
+            ((bits >> 4) & 15) as u8,
+            ((bits >> 8) & 15) as u8,
+        ])
+    }
+}
+
 pub(super) struct LightField {
     blocks: Vec<Block>,
     cost: Vec<u8>,
@@ -114,7 +140,17 @@ impl LightField {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn relight(&mut self, mut sample: impl FnMut(Pos) -> Block) {
+        self.relight_columns(|x, z| {
+            std::array::from_fn(|layer| sample([x, MIN_Y + layer as i32, z]))
+        });
+    }
+
+    pub(super) fn relight_columns(
+        &mut self,
+        mut read: impl FnMut(i32, i32) -> [Block; world::HEIGHT],
+    ) {
         self.warm.values.fill(0);
         self.cool.values.fill(0);
 
@@ -127,9 +163,10 @@ impl LightField {
                     lowest_light: HEIGHT - 1,
                 };
                 self.sky.values[base + HEIGHT - 1] = MAX_LIGHT;
-                for layer in (1..HEIGHT - 1).rev() {
+                let blocks = read(x, z);
+                for (offset, block) in blocks.into_iter().enumerate().rev() {
+                    let layer = offset + 1;
                     let cell = base + layer;
-                    let block = sample([x, MIN_Y - 1 + layer as i32, z]);
                     let cost = transmission(block);
                     self.blocks[cell] = block;
                     self.cost[cell] = cost;
@@ -170,6 +207,26 @@ impl LightField {
         self.sky.spread(&self.cost);
         self.warm.spread(&self.cost);
         self.cool.spread(&self.cost);
+    }
+
+    pub(super) fn probes(&self) -> LightProbes {
+        let mut voxels = Vec::with_capacity(SIDE as usize * SIDE as usize * world::HEIGHT);
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let base = Self::index([x, MIN_Y, z]);
+                for i in base..base + world::HEIGHT {
+                    voxels.push(
+                        u16::from(self.sky.values[i])
+                            | (u16::from(self.warm.values[i]) << 4)
+                            | (u16::from(self.cool.values[i]) << 8)
+                            | (u16::from(self.blocks[i].opaque()) << 15),
+                    );
+                }
+            }
+        }
+        LightProbes {
+            voxels: voxels.into_boxed_slice(),
+        }
     }
 
     fn seed_sky(&mut self, a: usize, b: usize) {

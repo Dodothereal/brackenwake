@@ -146,7 +146,7 @@ impl Block {
 
 use Block::*;
 type Point = [i64; 2];
-const HEIGHT: usize = (MAX_Y - MIN_Y) as usize;
+pub const HEIGHT: usize = (MAX_Y - MIN_Y) as usize;
 const WATER_Y: i32 = 10;
 
 pub struct Chunk {
@@ -164,6 +164,13 @@ impl Chunk {
 
     fn column_start(x: i32, z: i32) -> usize {
         (z * SIDE + x) as usize * HEIGHT
+    }
+
+    pub fn column_blocks(&self, x: i32, z: i32) -> &[Block; HEIGHT] {
+        let start = Self::column_start(x, z);
+        self.blocks[start..start + HEIGHT]
+            .try_into()
+            .expect("chunk columns have fixed height")
     }
 
     fn column(&mut self, x: i32, z: i32) -> &mut [Block] {

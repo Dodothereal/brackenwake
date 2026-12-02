@@ -132,7 +132,7 @@ impl GroundFauna {
     }
 
     /// Submit both animals and their contact shadows with the 3D camera active.
-    pub fn draw(&self, ambient: Vec3) {
+    pub fn draw(&self, lighting: impl Fn(Vec3) -> Vec3) {
         let Some(site) = self.site else { return };
         let species = Species::of(site.key.1);
         let mut mesh = self.mesh.borrow_mut();
@@ -142,7 +142,8 @@ impl GroundFauna {
             rig::shadow(&mut mesh.vertices, species, animal.position);
         }
         for animal in self.animals.iter().flatten() {
-            rig::assemble(&mut mesh.vertices, species, animal, ambient);
+            let chest = animal.position + Vec3::Y * (0.50 * species.bounds().y);
+            rig::assemble(&mut mesh.vertices, species, animal, lighting(chest));
         }
         if !mesh.vertices.is_empty() {
             let count = mesh.vertices.len() as u16;

@@ -31,7 +31,7 @@ use crate::fauna::Fauna;
 use crate::ground_fauna::GroundFauna;
 use crate::inventory::BELT;
 use crate::player::{Hit, Movement, raycast};
-use crate::render::Renderer;
+use crate::render::{Renderer, SceneLight};
 use crate::session::{DEFAULT_SEED, Expedition};
 use crate::ui::{Hud, SurveyBearing};
 use crate::vitals::{Exposure, VitalEvent};
@@ -769,8 +769,31 @@ impl Live {
 
     fn survey_bearing(&self) -> Option<SurveyBearing> {
         let cave = self.game.terrain.cave_route()?;
-        let target = Vec3::from_array(cave.entrance.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
-        let offset = target - self.game.player.position;
+        let center = |p: Pos| Vec3::from_array(p.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
+        let location = self.game.player.position;
+        let entrance = center(cave.entrance);
+        let surveyed = self.game.cave_surveyed();
+        let mut target = entrance;
+        let mut cue = surveyed.then_some("SURVEYED");
+        if location.z < entrance.z - 0.35
+            && let Some((index, nearest)) =
+                cave.waypoints.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    location
+                        .distance_squared(center(**a))
+                        .total_cmp(&location.distance_squared(center(**b)))
+                })
+            && location.distance_squared(center(*nearest)) < 2.4_f32.powi(2)
+        {
+            let next = if surveyed {
+                cue = Some("EXIT");
+                index.saturating_sub(1)
+            } else {
+                cue = Some("DESCEND");
+                (index + 1).min(cave.waypoints.len() - 1)
+            };
+            target = center(cave.waypoints[next]);
+        }
+        let offset = target - location;
         let distance = offset.length();
         if distance > 92.0 {
             return None;
@@ -784,7 +807,7 @@ impl Live {
             name: cave.name,
             heading,
             distance: distance.round() as u32,
-            surveyed: self.game.cave_surveyed(),
+            cue,
         })
     }
 
@@ -809,18 +832,35 @@ impl Live {
         let realm = self.game.terrain.realm;
         let hit = if focus { self.hit() } else { None };
         let weather = self.game.weather();
+        let carried_lamp = self
+            .game
+            .inventory
+            .selected()
+            .is_some_and(|stack| stack.block == Block::Lamp);
         let (frustum, ambient) = self.renderer.draw(
             &self.game.player,
             realm,
-            self.game.light(),
-            weather,
+            SceneLight {
+                daylight: self.game.light(),
+                weather,
+                carried_lamp,
+            },
             now,
             bob,
         );
+        let eye = self.game.player.eye();
+        let local_light = |point: Vec3| {
+            let terrain = self.renderer.ambient_at(point, ambient);
+            if carried_lamp {
+                terrain.max(render::carried_lamp_light(point.distance(eye)))
+            } else {
+                terrain
+            }
+        };
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
-        self.fauna.draw(now, ambient);
-        self.ground_fauna.draw(ambient);
+        self.fauna.draw(now, local_light);
+        self.ground_fauna.draw(local_light);
         let phase = self.game.workshop_phase();
         let coords = self.game.player.position.floor().as_ivec3().to_array();
         let mut fixtures: Vec<_> = self
@@ -838,7 +878,8 @@ impl Live {
             fixtures.truncate(WORKSHOP_DETAIL_LIMIT);
         }
         for (&pos, machine) in fixtures {
-            workshop_art::draw(pos, machine, now, phase, atlas, ambient);
+            let light_position = Vec3::from_array(pos.map(|n| n as f32)) + vec3(0.5, 1.02, 0.5);
+            workshop_art::draw(pos, machine, now, phase, atlas, local_light(light_position));
         }
         if let Some(hit) = hit {
             Renderer::outline(hit.block, now);
@@ -849,7 +890,7 @@ impl Live {
                 chip.center,
                 Vec3::splat(size),
                 None,
-                render::tint(chip.color, ambient),
+                render::tint(chip.color, local_light(chip.center)),
             );
         }
         self.weather_art
