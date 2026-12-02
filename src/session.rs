@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -53,8 +54,31 @@ struct Save {
 pub struct Terrain {
     pub seed: u64,
     pub realm: Realm,
-    pub chunks: HashMap<Region, Chunk>,
-    edits: HashMap<(Realm, Region), HashMap<Pos, Block>>,
+    pub chunks: HashMap<Region, Arc<Chunk>>,
+    edits: HashMap<(Realm, Region), Arc<HashMap<Pos, Block>>>,
+}
+
+pub struct MeshArea {
+    origin: [i32; 2],
+    tiles: [Arc<Chunk>; 9],
+    changes: [Option<Arc<HashMap<Pos, Block>>>; 9],
+}
+
+impl MeshArea {
+    pub fn sample(&self, local: Pos) -> Block {
+        let [x, y, z] = local;
+        let dx = x.div_euclid(world::SIDE);
+        let dz = z.div_euclid(world::SIDE);
+        let index = ((dz + 1) * 3 + dx + 1) as usize;
+        let global = [self.origin[0] + x, y, self.origin[1] + z];
+        if let Some(&block) = self.changes[index]
+            .as_ref()
+            .and_then(|changes| changes.get(&global))
+        {
+            return block;
+        }
+        self.tiles[index].get(x.rem_euclid(world::SIDE), y, z.rem_euclid(world::SIDE))
+    }
 }
 
 impl Terrain {
@@ -70,7 +94,26 @@ impl Terrain {
     pub fn prepare(&mut self, region: Region) {
         self.chunks
             .entry(region)
-            .or_insert_with(|| world::generate(self.seed, self.realm, region));
+            .or_insert_with(|| Arc::new(world::generate(self.seed, self.realm, region)));
+    }
+
+    pub fn mesh_area(&mut self, center: Region) -> MeshArea {
+        let regions: [Region; 9] = std::array::from_fn(|i| {
+            [
+                center[0] + (i % 3) as i32 - 1,
+                center[1] + (i / 3) as i32 - 1,
+            ]
+        });
+        let tiles = regions.map(|region| {
+            self.prepare(region);
+            Arc::clone(&self.chunks[&region])
+        });
+        let changes = regions.map(|region| self.edits.get(&(self.realm, region)).cloned());
+        MeshArea {
+            origin: center.map(|value| value * world::SIDE),
+            tiles,
+            changes,
+        }
     }
 
     fn set(&mut self, pos: Pos, value: Block) {
@@ -82,7 +125,7 @@ impl Terrain {
             pos[1],
             pos[2].rem_euclid(world::SIDE),
         );
-        let records = self.edits.entry((self.realm, region)).or_default();
+        let records = Arc::make_mut(self.edits.entry((self.realm, region)).or_default());
         if value == base {
             records.remove(&pos);
         } else {
@@ -117,7 +160,7 @@ impl Terrain {
         let mut ordered = BTreeMap::new();
         for (&(realm, _), region) in &self.edits {
             let realm_order = Realm::ALL.iter().position(|&r| r == realm).unwrap();
-            for (&pos, &block) in region {
+            for (&pos, &block) in region.iter() {
                 ordered.insert((realm_order, pos), Edit { realm, pos, block });
             }
         }
@@ -303,10 +346,7 @@ impl Expedition {
         let mut terrain = Terrain::new(save.seed, save.realm);
         for edit in save.edits {
             let key = (edit.realm, world::region_at(edit.pos));
-            if terrain
-                .edits
-                .entry(key)
-                .or_default()
+            if Arc::make_mut(terrain.edits.entry(key).or_default())
                 .insert(edit.pos, edit.block)
                 .is_some()
             {
@@ -571,5 +611,19 @@ mod tests {
         restored.travel(Realm::Lowlands);
         let (cache, _) = restored.cache_inventory(p).unwrap();
         assert_eq!(cache.slots[0].unwrap().block, Block::Boards);
+    }
+
+    #[test]
+    fn meshing_area_is_an_immutable_snapshot_across_borders() {
+        let mut terrain = Terrain::new(DEFAULT_SEED, Realm::Lowlands);
+        let pos = [-1, 21, 16];
+        terrain.set(pos, Block::Lamp);
+        let first = terrain.mesh_area([0, 0]);
+        terrain.set(pos, Block::Air);
+        let second = terrain.mesh_area([0, 0]);
+        assert_eq!(first.sample(pos), Block::Lamp);
+        assert_eq!(second.sample(pos), Block::Air);
+        terrain.enter(Realm::Skyreach);
+        assert_eq!(first.sample(pos), Block::Lamp);
     }
 }

@@ -39,7 +39,9 @@ const HELP: &str = "Brackenwake
   --save PATH            Read and write this expedition (default: saves/trail.json)
   --capture DIRECTORY    Record the reproducible review route in a fresh expedition
   --encoder FFMPEG       Encode the capture route to H.264 video using this executable
-  --benchmark PATH      Write frametimes for 720 warmed frames across the three realms
+  --benchmark PATH      Write timings for 720 warmed frames across the three realms
+  --benchmark-route PATH
+                        Measure terrain streaming during travel and traversal
   --help                 Print these arguments";
 
 struct Options {
@@ -48,6 +50,7 @@ struct Options {
     capture: Option<PathBuf>,
     encoder: Option<PathBuf>,
     benchmark: Option<PathBuf>,
+    benchmark_route: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ fn options() -> Result<Option<Options>, String> {
         capture: None,
         encoder: None,
         benchmark: None,
+        benchmark_route: false,
     };
     while let Some(flag) = args.next() {
         let Some(flag) = flag.to_str() else {
@@ -85,7 +89,13 @@ fn options() -> Result<Option<Options>, String> {
             "--save" => options.save = value()?.into(),
             "--capture" => options.capture = Some(value()?.into()),
             "--encoder" => options.encoder = Some(value()?.into()),
-            "--benchmark" => options.benchmark = Some(value()?.into()),
+            "--benchmark" | "--benchmark-route" => {
+                if options.benchmark.is_some() {
+                    return Err("select one benchmarking mode".into());
+                }
+                options.benchmark = Some(value()?.into());
+                options.benchmark_route = flag == "--benchmark-route";
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -178,14 +188,19 @@ async fn run(game: Expedition, settings: Options) {
         return;
     }
     if let Some(path) = settings.benchmark {
-        if let Err(error) = review::benchmark(&mut state, &atlas, &path).await {
+        let report = if settings.benchmark_route {
+            review::benchmark_route(&mut state, &atlas, &path).await
+        } else {
+            review::benchmark(&mut state, &atlas, &path).await
+        };
+        if let Err(error) = report {
             eprintln!("Benchmark failed: {error}");
             std::process::exit(1);
         }
         return;
     }
     let path = settings.save;
-    state.stream(&atlas, 13);
+    state.stream(&atlas, 4);
     prevent_quit();
     show_mouse(true);
     let mut elapsed = 0.0;
@@ -301,7 +316,7 @@ async fn run(game: Expedition, settings: Options) {
         } else {
             Movement::default()
         };
-        state.stream(&atlas, 1);
+        state.stream_interactive(&atlas);
         accumulator += delta;
         while accumulator >= SIM_STEP {
             state.tick(
@@ -326,7 +341,7 @@ async fn run(game: Expedition, settings: Options) {
                 state.interact(true, elapsed);
             }
             if is_key_pressed(KeyCode::R) && state.travel(elapsed, input.sprint) {
-                state.stream(&atlas, 13);
+                state.stream(&atlas, 2);
             }
         }
 
@@ -469,6 +484,17 @@ impl Live {
             atlas,
             self.game.player.position,
             budget,
+            true,
+        );
+    }
+
+    fn stream_interactive(&mut self, atlas: &Atlas) {
+        self.renderer.stream(
+            &mut self.game.terrain,
+            atlas,
+            self.game.player.position,
+            2,
+            false,
         );
     }
 
@@ -867,7 +893,7 @@ fn held_block(atlas: &Atlas, block: Block, grip: Vec2, unit: f32, swing: f32) {
     };
     for (corners, normal, shade) in parts {
         let start = mesh.vertices.len() as u16;
-        let uv = atlas.uv(block, normal);
+        let uv = Atlas::face_uv(block, normal);
         mesh.vertices.extend(
             corners
                 .into_iter()

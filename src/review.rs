@@ -685,3 +685,59 @@ pub async fn benchmark(live: &mut Live, atlas: &Atlas, path: &Path) -> Result<()
     println!("Recorded 720 warmed frames in {}", path.display());
     Ok(())
 }
+
+/// Exercise the desktop frame path using the same mesh budget as interactive travel.
+pub async fn benchmark_route(live: &mut Live, atlas: &Atlas, path: &Path) -> Result<()> {
+    use std::time::Instant;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut trace = BufWriter::new(File::create(path)?);
+    writeln!(
+        trace,
+        "realm,frame,frame_ms,stream_ms,submit_ms,meshed_chunks"
+    )?;
+    for (realm_index, realm) in Realm::ALL.into_iter().enumerate() {
+        for frame in 0..240 {
+            let time = (240 * realm_index + frame) as f32 * (1.0 / 60.0);
+            let start_stream = Instant::now();
+            if frame == 0 {
+                live.arrive(realm, time);
+                live.stream(atlas, 2);
+                live.game.player.flying = true;
+            }
+            live.stream_interactive(atlas);
+            let stream_ms = start_stream.elapsed().as_secs_f64() * 1_000.0;
+
+            let movement = Movement {
+                forward: if frame > 75 { 0.84 } else { 0.0 },
+                jump: (75..98).contains(&frame),
+                sprint: true,
+                ..Movement::default()
+            };
+            for _ in 0..2 {
+                live.tick(movement, SIM_STEP, time);
+            }
+            live.game.player.yaw = (frame as f32 * 0.018).sin() * 0.71;
+            let start_draw = Instant::now();
+            live.draw(atlas, time, true, false, false);
+            unsafe { get_internal_gl() }.flush();
+            let submit_ms = start_draw.elapsed().as_secs_f64() * 1_000.0;
+            let meshed = live.renderer.chunk_count();
+            next_frame().await;
+            let frame_ms = f64::from(get_frame_time()) * 1_000.0;
+            writeln!(
+                trace,
+                "{},{frame},{frame_ms:.5},{stream_ms:.5},{submit_ms:.5},{meshed}",
+                realm.name()
+            )?;
+        }
+    }
+    trace.flush()?;
+    println!(
+        "Recorded 720 interactive-route frames in {}",
+        path.display()
+    );
+    Ok(())
+}

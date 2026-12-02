@@ -28,7 +28,7 @@ impl Atlas {
         Self { texture }
     }
 
-    pub fn uv(&self, block: Block, normal: [i32; 3]) -> [Vec2; 4] {
+    pub fn face_uv(block: Block, normal: [i32; 3]) -> [Vec2; 4] {
         // Nearest sampling sees the same color on either side of the tile edge.
         let (x, y) = tile_origin(face_tile(block, normal[1]));
         let left = x as f32 / WIDTH as f32;

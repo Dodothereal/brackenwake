@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
 
 use macroquad::miniquad::{
     self as mq, BufferLayout, BufferSource, BufferType, BufferUsage, Comparison, CullFace,
@@ -9,7 +11,7 @@ use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::player::Player;
-use crate::session::Terrain;
+use crate::session::{MeshArea, Terrain};
 use crate::world::{self, Block, Pos, Realm, Region};
 
 pub const VIEW: i32 = 4;
@@ -161,9 +163,68 @@ struct TerrainUniforms {
     time: f32,
 }
 
+struct MeshJob {
+    id: u64,
+    region: Region,
+    area: MeshArea,
+}
+
+struct MeshResult {
+    id: u64,
+    region: Region,
+    meshes: Vec<Mesh>,
+}
+
+struct MeshWorker {
+    inbox: Option<SyncSender<MeshJob>>,
+    outbox: Receiver<MeshResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MeshWorker {
+    fn new() -> Self {
+        let (inbox, jobs) = mpsc::sync_channel::<MeshJob>(4);
+        let (results, outbox) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("terrain-mesh".into())
+            .spawn(move || {
+                while let Ok(MeshJob { id, region, area }) = jobs.recv() {
+                    let meshes = build_meshes(&area, region);
+                    if results.send(MeshResult { id, region, meshes }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("could not start terrain meshing worker");
+        Self {
+            inbox: Some(inbox),
+            outbox,
+            handle: Some(handle),
+        }
+    }
+
+    fn enqueue(&self, job: MeshJob) -> bool {
+        self.inbox
+            .as_ref()
+            .is_some_and(|inbox| inbox.try_send(job).is_ok())
+    }
+}
+
+impl Drop for MeshWorker {
+    fn drop(&mut self) {
+        self.inbox.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct Renderer {
     meshes: HashMap<Region, Vec<ResidentMesh>>,
     dirty: HashSet<Region>,
+    worker: MeshWorker,
+    pending: HashMap<Region, u64>,
+    next_id: u64,
     chunk_shader: ShaderId,
     chunk_pipeline: Pipeline,
     sky_material: Material,
@@ -231,6 +292,9 @@ impl Renderer {
         Self {
             meshes: HashMap::new(),
             dirty: HashSet::new(),
+            worker: MeshWorker::new(),
+            pending: HashMap::new(),
+            next_id: 0,
             chunk_shader,
             chunk_pipeline,
             sky_material,
@@ -241,6 +305,7 @@ impl Renderer {
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.dirty.clear();
+        self.pending.clear();
     }
 
     pub fn invalidate(&mut self, pos: Pos) {
@@ -248,6 +313,7 @@ impl Renderer {
         for dx in [-1, 0, 1] {
             for dz in [-1, 0, 1] {
                 let region = world::region_at([pos[0] + dx, pos[1], pos[2] + dz]);
+                self.pending.remove(&region);
                 if self.meshes.contains_key(&region) {
                     self.dirty.insert(region);
                 }
@@ -255,13 +321,22 @@ impl Renderer {
         }
     }
 
-    pub fn stream(&mut self, terrain: &mut Terrain, atlas: &Atlas, position: Vec3, budget: usize) {
+    pub fn stream(
+        &mut self,
+        terrain: &mut Terrain,
+        atlas: &Atlas,
+        position: Vec3,
+        budget: usize,
+        synchronous: bool,
+    ) {
         let center = world::region_at(position.floor().as_ivec3().to_array());
         if center != self.center {
             self.center = center;
             self.meshes
                 .retain(|p, _| region_distance(*p, center) <= VIEW + 1);
             self.dirty.retain(|p| self.meshes.contains_key(p));
+            self.pending
+                .retain(|p, _| region_distance(*p, center) <= VIEW);
             terrain
                 .chunks
                 .retain(|p, _| region_distance(*p, center) <= REBUILD_MARGIN);
@@ -272,6 +347,22 @@ impl Renderer {
                 terrain.prepare([center[0] + x, center[1] + z]);
             }
         }
+        let texture = atlas.texture.raw_miniquad_id();
+        // A seam edit changes both face sets. Swap every affected mesh before drawing.
+        for region in std::mem::take(&mut self.dirty) {
+            let meshes = build_meshes(&terrain.mesh_area(region), region);
+            self.install(region, meshes, texture);
+        }
+        for _ in 0..budget.min(2) {
+            let Ok(result) = self.worker.outbox.try_recv() else {
+                break;
+            };
+            if self.pending.get(&result.region) == Some(&result.id) {
+                self.pending.remove(&result.region);
+                self.install(result.region, result.meshes, texture);
+            }
+        }
+
         let mut queued = 0;
         'rings: for radius in 0..=VIEW {
             for dx in -radius..=radius {
@@ -282,29 +373,46 @@ impl Renderer {
                     if dx.abs().max(dz.abs()) != radius {
                         continue;
                     }
-                    let p = [center[0] + dx, center[1] + dz];
-                    if self.meshes.contains_key(&p) && !self.dirty.contains(&p) {
+                    let region = [center[0] + dx, center[1] + dz];
+                    if self.meshes.contains_key(&region)
+                        || (!synchronous && self.pending.contains_key(&region))
+                    {
                         continue;
                     }
-                    for hx in -1..=1 {
-                        for hz in -1..=1 {
-                            terrain.prepare([p[0] + hx, p[1] + hz]);
+                    if synchronous {
+                        self.pending.remove(&region);
+                        let meshes = build_meshes(&terrain.mesh_area(region), region);
+                        self.install(region, meshes, texture);
+                    } else {
+                        if self.pending.len() >= 4 {
+                            break 'rings;
                         }
+                        let id = self.next_id;
+                        self.next_id = self.next_id.wrapping_add(1);
+                        let job = MeshJob {
+                            id,
+                            region,
+                            area: terrain.mesh_area(region),
+                        };
+                        if !self.worker.enqueue(job) {
+                            break 'rings;
+                        }
+                        self.pending.insert(region, id);
                     }
-                    let texture = atlas.texture.raw_miniquad_id();
-                    let meshes = build_meshes(terrain, atlas, p);
-                    self.meshes.insert(
-                        p,
-                        meshes
-                            .iter()
-                            .map(|mesh| ResidentMesh::upload(mesh, texture))
-                            .collect(),
-                    );
-                    self.dirty.remove(&p);
                     queued += 1;
                 }
             }
         }
+    }
+
+    fn install(&mut self, region: Region, meshes: Vec<Mesh>, texture: mq::TextureId) {
+        self.meshes.insert(
+            region,
+            meshes
+                .iter()
+                .map(|mesh| ResidentMesh::upload(mesh, texture))
+                .collect(),
+        );
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -351,22 +459,15 @@ impl Renderer {
         let gl = unsafe { get_internal_gl() }.quad_context;
         gl.begin_default_pass(PassAction::Nothing);
         gl.apply_pipeline(&self.chunk_pipeline);
+        let projection = camera.matrix();
         gl.apply_uniforms(UniformsSource::table(&TerrainUniforms {
-            projection: camera.matrix().to_cols_array(),
+            projection: projection.to_cols_array(),
             eye: eye.to_array(),
             fog: rgb(a.horizon).to_array(),
             time,
         }));
-        let bearing = vec2(direction.x, direction.z).normalize_or_zero();
-        let camera_pos = vec2(eye.x, eye.z);
         for (&p, meshes) in &self.meshes {
-            let frame = world::SIDE as f32;
-            let v = (vec2(p[0] as f32, p[1] as f32) + 0.5) * frame - camera_pos;
-            if region_distance(p, self.center) <= VIEW
-                && (v.length_squared() <= 29.0 * 29.0
-                    || v.normalize_or_zero().dot(bearing) >= -0.22
-                    || direction.y.abs() > 0.8)
-            {
+            if region_distance(p, self.center) <= VIEW && region_in_view(p, projection) {
                 for mesh in meshes {
                     mesh.draw(gl);
                 }
@@ -400,6 +501,29 @@ pub fn region_distance(a: Region, b: Region) -> i32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
 }
 
+fn region_in_view(region: Region, projection: Mat4) -> bool {
+    let edge = world::SIDE as f32;
+    let [x, z] = region.map(|v| v as f32 * edge);
+    let mut outside = 0b11_1111;
+    for x in [x, x + edge] {
+        for y in [world::MIN_Y as f32, world::MAX_Y as f32] {
+            for z in [z, z + edge] {
+                let p = projection * vec4(x, y, z, 1.0);
+                let mut code = 0;
+                for (i, coord) in p.to_array()[..3].iter().enumerate() {
+                    code |= u8::from(*coord < -p.w) << (2 * i);
+                    code |= u8::from(*coord > p.w) << (2 * i + 1);
+                }
+                outside &= code;
+                if outside == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct Neighborhood {
     cells: Vec<Block>,
 }
@@ -408,12 +532,12 @@ impl Neighborhood {
     const WIDTH: usize = (world::SIDE + 2) as usize;
     const HEIGHT: usize = (world::MAX_Y - world::MIN_Y + 2) as usize;
 
-    fn around(terrain: &Terrain, origin: Pos) -> Self {
+    fn around(area: &MeshArea) -> Self {
         let mut cells = Vec::with_capacity(Self::WIDTH * Self::WIDTH * Self::HEIGHT);
         for y in world::MIN_Y - 1..=world::MAX_Y {
             for z in -1..=world::SIDE {
                 for x in -1..=world::SIDE {
-                    cells.push(terrain.sample([origin[0] + x, y, origin[2] + z]));
+                    cells.push(area.sample([x, y, z]));
                 }
             }
         }
@@ -428,9 +552,9 @@ impl Neighborhood {
     }
 }
 
-fn build_meshes(terrain: &Terrain, atlas: &Atlas, region: Region) -> Vec<Mesh> {
+fn build_meshes(area: &MeshArea, region: Region) -> Vec<Mesh> {
     let origin = [region[0] * world::SIDE, 0, region[1] * world::SIDE];
-    let cached = Neighborhood::around(terrain, origin);
+    let cached = Neighborhood::around(area);
     let mut meshes = Vec::new();
     let mut mesh = Mesh::default();
     for y in world::MIN_Y..world::MAX_Y {
@@ -451,7 +575,7 @@ fn build_meshes(terrain: &Terrain, atlas: &Atlas, region: Region) -> Vec<Mesh> {
                         meshes.push(mesh);
                         mesh = Mesh::default();
                     }
-                    let uv = atlas.uv(block, face.normal);
+                    let uv = Atlas::face_uv(block, face.normal);
                     let start = add(add(origin, p), face.origin);
                     let fluid = block.is_liquid();
                     let emitting = matches!(
@@ -666,5 +790,16 @@ mod tests {
             let v = Vec3::from_array(face.v.map(|v| v as f32));
             assert_eq!(v.cross(u), Vec3::from_array(face.normal.map(|v| v as f32)));
         }
+    }
+
+    #[test]
+    fn camera_culls_behind_and_offscreen_chunks() {
+        let eye = vec3(8.0, 20.0, 8.0);
+        let projection = Mat4::perspective_rh_gl(1.2, 1.6, 0.05, 140.0)
+            * Mat4::look_at_rh(eye, eye + Vec3::Z, Vec3::Y);
+        assert!(region_in_view([0, 0], projection));
+        assert!(region_in_view([0, 2], projection));
+        assert!(!region_in_view([0, -2], projection));
+        assert!(!region_in_view([6, 0], projection));
     }
 }
