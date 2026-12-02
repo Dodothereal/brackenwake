@@ -12,6 +12,7 @@ mod session;
 mod storage;
 mod ui;
 mod vitals;
+mod weather_art;
 mod workshop;
 mod workshop_art;
 mod workshop_ui;
@@ -32,6 +33,7 @@ use crate::render::Renderer;
 use crate::session::{DEFAULT_SEED, Expedition};
 use crate::ui::Hud;
 use crate::vitals::{Exposure, VitalEvent};
+use crate::weather_art::WeatherArt;
 use crate::world::{Block, Pos, Realm};
 
 const SIM_HZ: u64 = 120;
@@ -471,6 +473,7 @@ struct Live {
     stride: f32,
     chips: Vec<Chip>,
     fauna: Fauna,
+    weather_art: WeatherArt,
     hurt: f32,
     mining: Mining,
 }
@@ -486,6 +489,7 @@ impl Live {
             stride: 0.0,
             chips: Vec::new(),
             fauna: Fauna::new(),
+            weather_art: WeatherArt::new(),
             hurt: 0.0,
             mining: Mining::default(),
         }
@@ -743,9 +747,15 @@ impl Live {
             };
         let realm = self.game.terrain.realm;
         let hit = if focus { self.hit() } else { None };
-        let (frustum, ambient) =
-            self.renderer
-                .draw(&self.game.player, realm, self.game.light(), now, bob);
+        let weather = self.game.weather();
+        let (frustum, ambient) = self.renderer.draw(
+            &self.game.player,
+            realm,
+            self.game.light(),
+            weather,
+            now,
+            bob,
+        );
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
         self.fauna.draw(now, ambient);
@@ -780,6 +790,8 @@ impl Live {
                 render::tint(chip.color, ambient),
             );
         }
+        self.weather_art
+            .draw(weather, &self.game.player, &self.game.terrain);
         set_default_camera();
         let eye = self.game.player.eye().floor().as_ivec3().to_array();
         if self.game.terrain.sample(eye).is_liquid() {

@@ -10,7 +10,7 @@ use macroquad::miniquad::{
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
-use crate::environment::Light;
+use crate::environment::{Light, Weather, WeatherKind};
 use crate::player::Player;
 use crate::session::{MeshArea, Terrain};
 use crate::world::{self, Block, Pos, Realm, Region};
@@ -163,6 +163,7 @@ struct TerrainUniforms {
     fog: [f32; 3],
     time: f32,
     ambient: [f32; 3],
+    fog_band: [f32; 2],
 }
 
 struct MeshJob {
@@ -251,6 +252,7 @@ impl Renderer {
                             UniformDesc::new("Fog", UniformType::Float3),
                             UniformDesc::new("Time", UniformType::Float1),
                             UniformDesc::new("Ambient", UniformType::Float3),
+                            UniformDesc::new("FogBand", UniformType::Float2),
                         ],
                     },
                 },
@@ -286,6 +288,7 @@ impl Renderer {
                     UniformDesc::new("Ground", UniformType::Float3),
                     UniformDesc::new("Sun", UniformType::Float3),
                     UniformDesc::new("Solar", UniformType::Float4),
+                    UniformDesc::new("Weather", UniformType::Float3),
                     UniformDesc::new("Camera", UniformType::Float4),
                     UniformDesc::new("Time", UniformType::Float1),
                 ],
@@ -445,10 +448,13 @@ impl Renderer {
         player: &Player,
         realm: Realm,
         light: Light,
+        weather: Weather,
         time: f32,
         bob: f32,
     ) -> (Frustum, Vec3) {
-        let (a, ambient) = graded_atmosphere(realm, light);
+        let (mut a, ambient) = graded_atmosphere(realm, light);
+        let ambient = weather_grade(&mut a, ambient, weather);
+        let fog_band = vec2(24.0, 76.0).lerp(vec2(13.0, 53.0), weather.density);
         let direction = player.direction();
         let eye = player.eye() + Vec3::Y * bob;
         let fov = 69.0f32.to_radians();
@@ -478,7 +484,11 @@ impl Renderer {
             "Camera",
             vec4(player.yaw, player.pitch, horizontal_scale, realm_code),
         );
-        self.sky_material.set_uniform("Time", time);
+        self.sky_material.set_uniform(
+            "Weather",
+            vec3(weather.density, weather.wind.x, weather.wind.y),
+        );
+        self.sky_material.set_uniform("Time", weather.seconds);
         gl_use_material(&self.sky_material);
         draw_rectangle(0.0, 0.0, screen_width(), screen_height(), WHITE);
         gl_use_default_material();
@@ -504,6 +514,7 @@ impl Renderer {
             fog: rgb(a.horizon).to_array(),
             time,
             ambient: ambient.to_array(),
+            fog_band: fog_band.to_array(),
         }));
         for (&p, meshes) in &self.meshes {
             if region_distance(p, self.center) <= VIEW && frustum.region(p) {
@@ -567,6 +578,19 @@ fn graded_atmosphere(realm: Realm, light: Light) -> (Atmosphere, Vec3) {
         .lerp(Vec3::ONE, light.daylight)
         .lerp(vec3(1.03, 0.71, 0.56), 0.49 * light.twilight);
     (sky, ambient)
+}
+
+fn weather_grade(sky: &mut Atmosphere, ambient: Vec3, weather: Weather) -> Vec3 {
+    let (haze, terrain) = match weather.kind {
+        WeatherKind::Rain => (vec3(0.55, 0.65, 0.68), vec3(0.64, 0.78, 0.84)),
+        WeatherKind::Ash => (vec3(0.49, 0.31, 0.25), vec3(0.81, 0.64, 0.56)),
+        WeatherKind::Spindrift => (vec3(0.66, 0.66, 0.83), vec3(0.77, 0.83, 0.99)),
+    };
+    let value = weather.density;
+    sky.high = color(rgb(sky.high).lerp(rgb(sky.high) * haze, value * 0.82));
+    sky.horizon = color(rgb(sky.horizon).lerp(rgb(sky.horizon) * haze, value * 0.40));
+    sky.ground = color(rgb(sky.ground).lerp(rgb(sky.ground) * haze, value * 0.40));
+    ambient * Vec3::ONE.lerp(terrain, value)
 }
 
 fn color(v: Vec3) -> Color {
@@ -813,6 +837,7 @@ uniform vec3 Eye;
 uniform vec3 Fog;
 uniform float Time;
 uniform vec3 Ambient;
+uniform vec2 FogBand;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
@@ -829,7 +854,7 @@ void main() {
     vec3 grade = light.a > 0.65 ? mix(Ambient, vec3(1.0), 0.82) : Ambient;
     ink *= grade;
     float d = distance(world, Eye);
-    float fog = smoothstep(24.0, 76.0, d);
+    float fog = smoothstep(FogBand.x, FogBand.y, d);
     gl_FragColor = vec4(mix(ink, Fog, fog * 0.99), 1.0);
 }
 "#;
@@ -853,6 +878,7 @@ uniform vec3 Horizon;
 uniform vec3 Ground;
 uniform vec3 Sun;
 uniform vec4 Solar;
+uniform vec3 Weather;
 uniform vec4 Camera;
 uniform float Time;
 varying vec2 plane;
@@ -879,7 +905,7 @@ void main() {
     vec2 sun_delta = vec2(sin(sun_angle), altitude - Solar.y);
     float sun_dist = length(sun_delta);
     float facing_sun = step(0.0, cos(sun_angle));
-    float above = smoothstep(-0.13, 0.04, Solar.y);
+    float above = smoothstep(-0.13, 0.04, Solar.y) * (1.0 - Weather.x * 0.85);
     sky = mix(sky, Sun, facing_sun * above * (1.0 - smoothstep(0.03, 0.33, sun_dist)) * 0.52);
 
     vec2 pixel_sun = floor(sun_delta * 188.0) / 188.0;
@@ -893,19 +919,21 @@ void main() {
         float seed = hash(vec2(mod(cell.x, 224.0), cell.y));
         vec2 point = fract(constellation) - vec2(0.5, 0.5);
         float star = step(0.968, seed) * (1.0 - smoothstep(0.06, 0.26, length(point)));
-        float any_stars = smoothstep(0.06, 0.25, altitude) * dark * dark;
+        float any_stars = smoothstep(0.06, 0.25, altitude) * dark * dark * (1.0 - Weather.x);
         sky += vec3(0.70, 0.84, 1.0) * star * any_stars * (0.32 + seed * 0.27);
         vec2 moon_delta = vec2(-sin(sun_angle), altitude + Solar.y * 0.78);
         float disk = 1.0 - smoothstep(0.030, 0.039, length(moon_delta));
         float shade = smoothstep(0.030, 0.042, length(moon_delta - vec2(0.017, 0.004)));
-        float moon = disk * mix(0.28, 1.0, shade) * (1.0 - facing_sun) * dark;
+        float moon = disk * mix(0.28, 1.0, shade) * (1.0 - facing_sun) * dark * (1.0 - Weather.x);
         sky = mix(sky, vec3(0.72, 0.83, 0.98), moon);
     }
 
     float bands = sin(altitude * 35.0 + sin(azimuth * 2.4) * 1.0);
-    vec2 whorl = vec2(azimuth * 9.0 + Time * 0.020, altitude * 31.0);
+    vec2 drift = vec2(Time * 0.020, 0.0);
+    drift += Weather.yz * (sin(Time * 0.031) * Weather.x * 0.25);
+    vec2 whorl = vec2(azimuth * 9.0, altitude * 31.0) + drift;
     float clouds = noise(whorl) * 0.71 + noise(whorl * 2.4) * 0.22 + bands * 0.075;
-    float cloud = smoothstep(0.53, 0.72, clouds);
+    float cloud = smoothstep(0.53, 0.72, clouds + Weather.x * 0.18);
     float cloud_mask = smoothstep(0.04, 0.16, altitude) * (1.0 - smoothstep(0.49, 0.91, altitude));
     if (Camera.w > 1.5) {
         cloud_mask += (1.0 - smoothstep(-0.49, -0.13, altitude)) * 0.82;

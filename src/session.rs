@@ -166,6 +166,22 @@ impl Terrain {
         })
     }
 
+    /// Highest opaque voxel in a loaded column, including the latest construction edits.
+    pub fn weather_ceiling(&self, x: i32, z: i32) -> Option<i32> {
+        let region = world::region_at([x, 0, z]);
+        let chunk = self.chunks.get(&region)?;
+        let edits = self.edits.get(&(self.realm, region));
+        let local_x = x.rem_euclid(world::SIDE);
+        let local_z = z.rem_euclid(world::SIDE);
+        (world::MIN_Y..world::MAX_Y).rev().find(|&y| {
+            edits
+                .and_then(|edits| edits.get(&[x, y, z]))
+                .copied()
+                .unwrap_or_else(|| chunk.get(local_x, y, local_z))
+                .opaque()
+        })
+    }
+
     pub fn enter(&mut self, realm: Realm) {
         self.realm = realm;
         self.chunks.clear();
@@ -365,6 +381,14 @@ impl Expedition {
 
     pub fn light(&self) -> crate::environment::Light {
         crate::environment::light(self.terrain.realm, self.environment_ticks)
+    }
+
+    pub fn weather(&self) -> crate::environment::Weather {
+        crate::environment::weather(
+            self.terrain.realm,
+            self.terrain.seed,
+            self.environment_ticks,
+        )
     }
 
     pub fn workshop_step(&mut self) {
@@ -720,6 +744,21 @@ mod tests {
         loaded.save(&path).unwrap();
         let latest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(latest["schema"], SCHEMA);
+    }
+
+    #[test]
+    fn weather_cover_tracks_building_edits_and_releases_an_open_roof() {
+        let mut terrain = Terrain::new(DEFAULT_SEED, Realm::Lowlands);
+        let [x, z] = [-12, 14];
+        assert_eq!(terrain.weather_ceiling(x, z), None);
+        terrain.prepare(world::region_at([x, 0, z]));
+        let base = terrain.weather_ceiling(x, z).unwrap();
+        let roof = [x, world::MAX_Y - 1, z];
+        assert!(base < roof[1]);
+        terrain.set(roof, Block::Boards);
+        assert_eq!(terrain.weather_ceiling(x, z), Some(roof[1]));
+        terrain.set(roof, Block::Air);
+        assert_eq!(terrain.weather_ceiling(x, z), Some(base));
     }
 
     #[test]
