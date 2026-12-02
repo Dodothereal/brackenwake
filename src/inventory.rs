@@ -31,6 +31,13 @@ pub struct Recipe {
     pub output: Stack,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CraftAvailability {
+    Ready,
+    MissingMaterials,
+    NoRoom,
+}
+
 pub const RECIPES: &[Recipe] = &[
     Recipe {
         name: "Saw boards",
@@ -241,14 +248,7 @@ impl Inventory {
                 .iter()
                 .filter(|(item, _)| *item == block)
                 .try_fold(0_u16, |total, &(_, count)| total.checked_add(count))?;
-            let available = self
-                .slots
-                .iter()
-                .flatten()
-                .filter(|slot| slot.block == block)
-                .map(|slot| slot.count)
-                .sum::<u16>();
-            upper = upper.min(available.checked_div(needed)?);
+            upper = upper.min(self.owned(block).checked_div(needed)?);
         }
         for batches in (1..=upper).rev() {
             if let Some(output) = self.craft_quantity(recipe, batches) {
@@ -258,8 +258,26 @@ impl Inventory {
         None
     }
 
-    pub fn can_craft(&self, recipe: &Recipe) -> bool {
-        self.crafted_slots(recipe, 1).is_some()
+    pub fn craft_availability(&self, recipe: &Recipe) -> CraftAvailability {
+        let Some(mut slots) = self.spent_slots(recipe.inputs, 1) else {
+            return CraftAvailability::MissingMaterials;
+        };
+        if recipe.output.count > 0
+            && insert_into(&mut slots, recipe.output.block, recipe.output.count) == 0
+        {
+            CraftAvailability::Ready
+        } else {
+            CraftAvailability::NoRoom
+        }
+    }
+
+    pub fn owned(&self, block: Block) -> u16 {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|slot| slot.block == block)
+            .map(|slot| slot.count)
+            .sum()
     }
 
     pub fn can_pay(&self, cost: &[(Block, u16)]) -> bool {
@@ -564,14 +582,20 @@ mod tests {
         let recipe = recipe_for(Block::Boards);
         let before = inventory.clone();
 
-        assert!(!inventory.can_craft(recipe));
+        assert_eq!(
+            inventory.craft_availability(recipe),
+            CraftAvailability::NoRoom
+        );
         assert!(!inventory.craft(recipe));
         assert_eq!(inventory.slots, before.slots);
         assert_eq!(inventory.selected, before.selected);
         assert_eq!(inventory.cursor, before.cursor);
 
         inventory.slots[BELT] = stack(Block::Log, 1);
-        assert!(inventory.can_craft(recipe));
+        assert_eq!(
+            inventory.craft_availability(recipe),
+            CraftAvailability::Ready
+        );
         assert!(inventory.craft(recipe));
         assert_eq!(inventory.slots[0], stack(Block::Log, 2));
         assert_eq!(inventory.slots[1], stack(Block::Boards, MAX_STACK));
@@ -596,7 +620,11 @@ mod tests {
         );
 
         inventory.cursor = stack(Block::Log, 1);
-        assert!(!inventory.can_craft(gate));
+        assert_eq!(inventory.owned(Block::Log), 0);
+        assert_eq!(
+            inventory.craft_availability(gate),
+            CraftAvailability::MissingMaterials
+        );
         inventory.click(5, false);
 
         let stone = inventory.slots[1].take();

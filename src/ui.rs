@@ -4,7 +4,9 @@ use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::equipment::{Equipment, ToolKind};
-use crate::inventory::{BELT, Inventory, RECIPES, Recipe, SLOTS, SpreadMode, Stack};
+use crate::inventory::{
+    BELT, CraftAvailability, Inventory, RECIPES, Recipe, SLOTS, SpreadMode, Stack,
+};
 use crate::world::{Block, Realm};
 
 const CYPRESS: Color = Color::new(0.054, 0.091, 0.079, 0.97);
@@ -498,14 +500,15 @@ const VISIBLE_RECIPES: usize = 6;
 #[derive(Clone, Copy)]
 enum CraftNotice {
     Made(Block, u16),
-    Unavailable,
+    Unavailable(CraftAvailability),
 }
 
 impl CraftNotice {
     fn message(self) -> String {
         match self {
             Self::Made(block, quantity) => format!("Crafted {} x{quantity}", block.name()),
-            Self::Unavailable => "Recipe unavailable".into(),
+            Self::Unavailable(CraftAvailability::NoRoom) => "No room for crafted blocks".into(),
+            Self::Unavailable(_) => "Missing ingredients".into(),
         }
     }
 }
@@ -687,9 +690,10 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             } else {
                 inventory.craft_quantity(recipe, 1)
             };
-            let notice = count.map_or(CraftNotice::Unavailable, |count| {
-                CraftNotice::Made(recipe.output.block, count)
-            });
+            let notice = count.map_or_else(
+                || CraftNotice::Unavailable(inventory.craft_availability(recipe)),
+                |count| CraftNotice::Made(recipe.output.block, count),
+            );
             CRAFT_NOTICE.set(Some((notice, get_time() + 1.8)));
             feedback = Some(notice.message());
         }
@@ -737,7 +741,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             atlas,
             recipe_rect(row),
             recipe,
-            inventory.can_craft(recipe),
+            inventory.craft_availability(recipe),
             hovered_recipe.is_some_and(|(active, _)| active == row),
         );
     }
@@ -761,7 +765,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
     } else if let Some(stack) = hovered_slot.and_then(|index| inventory.slots[index]) {
         draw_stack_tip(c, pointer, logical_screen, stack);
     } else if let Some((_, recipe)) = hovered_recipe {
-        draw_recipe_tip(c, pointer, logical_screen, recipe);
+        draw_recipe_tip(c, pointer, logical_screen, recipe, inventory);
     }
     feedback
 }
@@ -908,9 +912,10 @@ fn draw_recipe(
     atlas: &Atlas,
     bounds: Rect,
     recipe: &Recipe,
-    ready: bool,
+    availability: CraftAvailability,
     hovered: bool,
 ) {
+    let ready = availability == CraftAvailability::Ready;
     let row = c.sub(bounds.x, bounds.y);
     let rect = Rect::new(0.0, 0.0, bounds.w, bounds.h);
     row.rect(rect, if hovered { SPRUCE } else { WELL });
@@ -929,7 +934,11 @@ fn draw_recipe(
         row.icon(atlas, block, x, 39.0, 16.0);
         row.text(&count.to_string(), x + 11.0, 44.0, 12, MUTED);
     }
-    let action = if ready { "CRAFT" } else { "Unavailable" };
+    let action = match availability {
+        CraftAvailability::Ready => "CRAFT",
+        CraftAvailability::MissingMaterials => "Need items",
+        CraftAvailability::NoRoom => "No room",
+    };
     let button = Rect::new(bounds.w - 97.0, 14.0, 86.0, 26.0);
     row.rect(button, if ready { SPRUCE } else { CYPRESS });
     row.outline(button, if ready { TEAL } else { RULE });
@@ -1021,16 +1030,30 @@ fn draw_stack_tip(c: Canvas, pointer: Vec2, viewport: Rect, stack: Stack) {
     tip.text(&format!("Quantity  {}", stack.count), 12.0, 42.0, 13, MUTED);
 }
 
-fn draw_recipe_tip(c: Canvas, pointer: Vec2, viewport: Rect, recipe: &Recipe) {
+fn draw_recipe_tip(
+    c: Canvas,
+    pointer: Vec2,
+    viewport: Rect,
+    recipe: &Recipe,
+    inventory: &Inventory,
+) {
     let width = 222.0;
     let height = 37.0 + 20.0 * recipe.inputs.len() as f32;
     let tip = pointer_card(c, pointer, viewport, width, height);
     tip.plate(Rect::new(0.0, 0.0, width, height));
     tip.text("INGREDIENTS", 12.0, 21.0, 12, AMBER);
+    tip.right("HAVE / NEED", width - 12.0, 21.0, 11, MUTED);
     for (i, &(block, count)) in recipe.inputs.iter().enumerate() {
         let y = 42.0 + i as f32 * 20.0;
-        tip.fit(block.name(), 12.0, y, 15, 151.0, PARCHMENT);
-        tip.right(&format!("x{count}"), width - 12.0, y, 14, MUTED);
+        let owned = inventory.owned(block);
+        tip.fit(block.name(), 12.0, y, 15, 137.0, PARCHMENT);
+        tip.right(
+            &format!("{owned} / {count}"),
+            width - 12.0,
+            y,
+            14,
+            if owned < count { AMBER } else { TEAL },
+        );
     }
 }
 
