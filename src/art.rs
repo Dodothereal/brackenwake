@@ -5,13 +5,14 @@ const TILE: usize = 32;
 const GUTTER: usize = 2;
 const CELL: usize = TILE + GUTTER * 2;
 const COLUMNS: usize = 8;
+const GRASS_SIDE: usize = Block::ALL.len();
+const LOG_END: usize = GRASS_SIDE + 1;
+const WATER_SIDE: usize = LOG_END + 1;
+const LAMP_CAP: usize = WATER_SIDE + 1;
+const GATE_CAP: usize = LAMP_CAP + 1;
+const FACE_COUNT: usize = GATE_CAP + 1;
 const WIDTH: usize = COLUMNS * CELL;
-const HEIGHT: usize = 3 * CELL;
-const GRASS_SIDE: usize = 19;
-const LOG_END: usize = 20;
-const WATER_SIDE: usize = 21;
-const LAMP_CAP: usize = 22;
-const GATE_CAP: usize = 23;
+const HEIGHT: usize = FACE_COUNT.div_ceil(COLUMNS) * CELL;
 
 pub struct Atlas {
     pub texture: Texture2D,
@@ -26,6 +27,7 @@ impl Atlas {
     }
 
     pub fn uv(&self, block: Block, normal: [i32; 3]) -> [Vec2; 4] {
+        // Nearest sampling sees the same color on either side of the tile edge.
         let (x, y) = tile_origin(face_tile(block, normal[1]));
         let left = x as f32 / WIDTH as f32;
         let right = (x + TILE) as f32 / WIDTH as f32;
@@ -86,7 +88,7 @@ fn paint_atlas() -> Vec<u8> {
     let mut pixels = vec![0; WIDTH * HEIGHT * 4];
     let turf = turf();
     let soil = soil();
-    for tile in 1..COLUMNS * (HEIGHT / CELL) {
+    for tile in 1..FACE_COUNT {
         let face = match tile {
             GRASS_SIDE => grass_bank(&turf, &soil),
             LOG_END => endgrain(),
@@ -150,6 +152,7 @@ impl Tile {
         self.pigment[y.rem_euclid(TILE as i32) as usize][x.rem_euclid(TILE as i32) as usize]
     }
 
+    // Motifs crossing a tile edge continue on the opposite edge.
     fn over(&mut self, x: i32, y: i32, ink: Ink, opacity: f32) {
         let pixel = &mut self.pigment[y.rem_euclid(TILE as i32) as usize]
             [x.rem_euclid(TILE as i32) as usize];
@@ -469,8 +472,8 @@ fn sand() -> Tile {
 
 fn water(surface: bool) -> Tile {
     let mut tile = Tile::new(|x, y| {
-        let sweep = phase(y * 3.0 + 2.2 * phase(x + y).sin()).sin() * 0.08;
-        let value = 0.24 + 0.56 * pigment(x, y, 51) + sweep;
+        let sweep = phase(y * 3.0 + 2.2 * phase(x + y).sin()).sin() * 0.06;
+        let value = 0.32 + 0.42 * pigment(x, y, 51) + sweep;
         let hue = if surface {
             [[31, 65, 84], [41, 92, 111], [57, 131, 135], [112, 172, 159]]
         } else {
@@ -480,37 +483,28 @@ fn water(surface: bool) -> Tile {
     });
     let glint = [134, 194, 180];
     tile.stroke(
-        &[(-2., 5.), (4., 5.), (9., 7.), (15., 7.)],
-        0.54,
+        &[(2., 5.), (6., 5.), (11., 7.), (15., 7.)],
+        0.72,
         glint,
-        0.53,
+        0.35,
     );
     tile.stroke(
-        &[(17., 18.), (24., 16.), (28., 17.), (33., 21.)],
-        0.52,
+        &[(17., 18.), (22., 16.4), (26., 16.7), (29., 18.)],
+        0.68,
         glint,
-        0.55,
+        0.34,
     );
-    tile.stroke(&[(1., 26.), (8., 28.), (14., 28.)], 0.53, glint, 0.37);
+    tile.stroke(&[(-3., 25.), (2., 25.8), (6.7, 27.1)], 0.60, glint, 0.23);
     if surface {
         tile.stroke(
-            &[(9., 7.), (12., 9.), (13., 12.), (18., 14.), (22., 14.)],
-            0.55,
+            &[(9., 6.), (12., 9.), (13., 11.), (17., 12.)],
+            0.57,
             glint,
-            0.45,
+            0.24,
         );
-        tile.stroke(
-            &[(22., 1.), (26., 2.), (29., 4.), (31., 5.)],
-            0.51,
-            glint,
-            0.44,
-        );
-        tile.stroke(
-            &[(8., 28.), (11., 30.), (14., 33.), (20., 33.)],
-            0.52,
-            glint,
-            0.33,
-        );
+        tile.stroke(&[(23., 0.), (26., 1.), (28., 3.)], 0.60, glint, 0.29);
+        tile.stroke(&[(8., 27.7), (13., 28.5), (18., 28.)], 0.56, glint, 0.23);
+        tile.stroke(&[(19., 22.), (23., 21.7), (26., 22.5)], 0.63, glint, 0.19);
     }
     tile
 }
@@ -1062,22 +1056,29 @@ fn slate() -> Tile {
         0.30,
     );
     tile.stroke(
-        &[(-4., 22.), (4., 20.), (12., 21.), (21., 18.), (28., 22.)],
-        0.58,
+        &[(4., 20.), (12., 21.), (21., 18.), (25., 19.5)],
+        0.57,
         [41, 52, 74],
-        0.69,
+        0.50,
     );
     tile.stroke(
         &[(7., 21.), (12., 22.), (18., 20.), (20., 19.)],
         0.50,
         [145, 146, 169],
-        0.68,
+        0.51,
     );
     tile.stroke(
         &[(13., 25.), (16., 27.), (22., 26.), (26., 28.)],
         0.51,
         [144, 145, 168],
         0.44,
+    );
+    tile.stroke(&[(-4., 5.), (2., 4.), (8., 5.)], 0.55, [47, 59, 81], 0.38);
+    tile.stroke(
+        &[(25., 11.), (28., 12.), (32., 12.)],
+        0.52,
+        [153, 150, 173],
+        0.35,
     );
     tile
 }

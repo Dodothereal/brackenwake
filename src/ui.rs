@@ -212,7 +212,7 @@ fn draw_navigation(c: Canvas, realm: Realm, yaw: f32) {
         let ink = if degrees % 15 == 0 { AMBER } else { BRASS };
         c.line(x, 93.0 - height, x, 93.0, ink);
         if degrees % 45 == 0 && (26.0..=298.0).contains(&x) {
-            c.center(DIRECTIONS[(degrees / 45) as usize], x, 109.0, 12, MUTED);
+            c.center(DIRECTIONS[(degrees / 45) as usize], x, 109.0, 14, MUTED);
         }
     }
     c.diamond(162.0, 74.0, 4.0, TEAL);
@@ -519,25 +519,25 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
     c.line(9.0, 75.0, 991.0, 75.0, BRASS);
     c.line(559.0, 87.0, 559.0, 489.0, RULE);
     c.line(559.0, 87.0, 559.0, 103.0, AMBER);
-    c.text("BELT", SLOTS_X, 104.0, 16, AMBER);
-    c.right("1-8  /  QUICK ACCESS", 547.0, 104.0, 12, MUTED);
+    c.text("BELT", SLOTS_X, 104.0, 18, AMBER);
+    c.right("1-8  /  QUICK ACCESS", 547.0, 104.0, 14, MUTED);
 
     let used = inventory.slots[BELT..].iter().flatten().count();
     c.line(SLOTS_X, 187.0, 547.0, 187.0, RULE);
-    c.text("PACK", SLOTS_X, 211.0, 16, AMBER);
+    c.text("PACK", SLOTS_X, 211.0, 18, AMBER);
     c.right(
         &format!("{used:02} / {} SLOTS", SLOTS - BELT),
         547.0,
         211.0,
-        12,
+        14,
         MUTED,
     );
-    c.text("CRAFTING", RECIPE_X, 104.0, 16, AMBER);
+    c.text("CRAFTING", RECIPE_X, 104.0, 18, AMBER);
     c.right(
         &format!("{:02} RECIPES", RECIPES.len()),
         973.0,
         104.0,
-        12,
+        14,
         MUTED,
     );
 
@@ -667,25 +667,20 @@ fn draw_recipe(
     row.fit(recipe.name, 60.0, 22.0, 19, 222.0, PARCHMENT);
     let output_count = format!("x{}", recipe.output.count);
     row.right(&output_count, 43.0, 47.0, 11, MUTED);
-    for (i, &(block, count)) in recipe.inputs.iter().take(6).enumerate() {
+    for (i, &(block, count)) in recipe.inputs.iter().take(5).enumerate() {
         let x = 67.0 + i as f32 * 39.0;
         row.icon(atlas, block, x, 39.0, 16.0);
         row.text(&count.to_string(), x + 11.0, 44.0, 12, MUTED);
     }
     let action = if ready { "CRAFT" } else { "Unavailable" };
-    row.rect(
-        Rect::new(bounds.w - 81.0, 14.0, 70.0, 26.0),
-        if ready { SPRUCE } else { CYPRESS },
-    );
-    row.outline(
-        Rect::new(bounds.w - 81.0, 14.0, 70.0, 26.0),
-        if ready { TEAL } else { RULE },
-    );
+    let button = Rect::new(bounds.w - 97.0, 14.0, 86.0, 26.0);
+    row.rect(button, if ready { SPRUCE } else { CYPRESS });
+    row.outline(button, if ready { TEAL } else { RULE });
     row.center(
         action,
-        bounds.w - 46.0,
-        31.0,
-        12,
+        button.x + button.w * 0.5,
+        32.0,
+        14,
         if ready { TEAL } else { MUTED },
     );
 }
