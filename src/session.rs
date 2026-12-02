@@ -16,7 +16,7 @@ use crate::workshop::{self, Facing, Machine, MachineKind, RunwaySupply};
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const WORKSHOP_PULSE_TICKS: u8 = 30;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -62,6 +62,8 @@ struct Save {
     workshop: Vec<StoredMachine>,
     #[serde(default)]
     workshop_ticks: [u8; 3],
+    #[serde(default)]
+    environment_ticks: u64,
 }
 
 pub struct Terrain {
@@ -190,6 +192,7 @@ pub struct Expedition {
     caches: HashMap<(Realm, Pos), Cache>,
     workshop: HashMap<Realm, BTreeMap<Pos, Machine>>,
     workshop_ticks: [u8; 3],
+    environment_ticks: u64,
 }
 
 impl Expedition {
@@ -205,6 +208,7 @@ impl Expedition {
             caches: HashMap::new(),
             workshop: HashMap::new(),
             workshop_ticks: [0; 3],
+            environment_ticks: 0,
         }
     }
 
@@ -353,6 +357,14 @@ impl Expedition {
                 cells.range([x - radius, i32::MIN, i32::MIN]..=[x + radius, i32::MAX, i32::MAX])
             })
             .filter(move |(pos, _)| (pos[1] - y).abs() <= radius && (pos[2] - z).abs() <= radius)
+    }
+
+    pub fn environment_step(&mut self) {
+        self.environment_ticks = self.environment_ticks.saturating_add(1);
+    }
+
+    pub fn light(&self) -> crate::environment::Light {
+        crate::environment::light(self.terrain.realm, self.environment_ticks)
     }
 
     pub fn workshop_step(&mut self) {
@@ -531,6 +543,7 @@ impl Expedition {
             caches,
             workshop,
             workshop_ticks: save.workshop_ticks,
+            environment_ticks: save.environment_ticks,
         })
     }
 
@@ -558,6 +571,7 @@ impl Expedition {
                     caches: self.stored_caches(),
                     workshop: self.stored_machines(),
                     workshop_ticks: self.workshop_ticks,
+                    environment_ticks: self.environment_ticks,
                 },
             )?;
             writer.flush()?;
@@ -692,6 +706,7 @@ mod tests {
             "caches",
             "workshop",
             "workshop_ticks",
+            "environment_ticks",
         ] {
             data.as_object_mut().unwrap().remove(field);
         }
@@ -701,9 +716,31 @@ mod tests {
         assert_eq!(loaded.vitals.health(), 1.0);
         assert_eq!(loaded.vitals.breath(), 1.0);
         assert_eq!(loaded.player.position, game.player.position);
+        assert_eq!(loaded.light(), game.light());
         loaded.save(&path).unwrap();
         let latest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(latest["schema"], SCHEMA);
+    }
+
+    #[test]
+    fn expedition_clock_continues_across_travel_and_loading() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("day-cycle.json");
+        let mut game = Expedition::new(DEFAULT_SEED);
+        for _ in 0..(crate::SIM_HZ * 180) {
+            game.environment_step();
+        }
+        let lowlands = game.light();
+        game.travel(Realm::Skyreach);
+        assert_ne!(game.light(), lowlands);
+        game.save(&path).unwrap();
+
+        let mut loaded = Expedition::load(&path).unwrap();
+        assert_eq!(loaded.light(), game.light());
+        loaded.travel(Realm::Lowlands);
+        assert_eq!(loaded.light(), lowlands);
+        loaded.environment_step();
+        assert_ne!(loaded.light(), lowlands);
     }
 
     #[test]

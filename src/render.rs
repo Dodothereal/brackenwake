@@ -10,6 +10,7 @@ use macroquad::miniquad::{
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
+use crate::environment::Light;
 use crate::player::Player;
 use crate::session::{MeshArea, Terrain};
 use crate::world::{self, Block, Pos, Realm, Region};
@@ -161,6 +162,7 @@ struct TerrainUniforms {
     eye: [f32; 3],
     fog: [f32; 3],
     time: f32,
+    ambient: [f32; 3],
 }
 
 struct MeshJob {
@@ -248,6 +250,7 @@ impl Renderer {
                             UniformDesc::new("Eye", UniformType::Float3),
                             UniformDesc::new("Fog", UniformType::Float3),
                             UniformDesc::new("Time", UniformType::Float1),
+                            UniformDesc::new("Ambient", UniformType::Float3),
                         ],
                     },
                 },
@@ -282,6 +285,7 @@ impl Renderer {
                     UniformDesc::new("Horizon", UniformType::Float3),
                     UniformDesc::new("Ground", UniformType::Float3),
                     UniformDesc::new("Sun", UniformType::Float3),
+                    UniformDesc::new("Solar", UniformType::Float4),
                     UniformDesc::new("Camera", UniformType::Float4),
                     UniformDesc::new("Time", UniformType::Float1),
                 ],
@@ -436,8 +440,15 @@ impl Renderer {
         self.meshes.len()
     }
 
-    pub fn draw(&self, player: &Player, realm: Realm, time: f32, bob: f32) -> Frustum {
-        let a = atmosphere(realm);
+    pub fn draw(
+        &self,
+        player: &Player,
+        realm: Realm,
+        light: Light,
+        time: f32,
+        bob: f32,
+    ) -> (Frustum, Vec3) {
+        let (a, ambient) = graded_atmosphere(realm, light);
         let direction = player.direction();
         let eye = player.eye() + Vec3::Y * bob;
         let fov = 69.0f32.to_radians();
@@ -454,6 +465,15 @@ impl Renderer {
         self.sky_material.set_uniform("Horizon", rgb(a.horizon));
         self.sky_material.set_uniform("Ground", rgb(a.ground));
         self.sky_material.set_uniform("Sun", rgb(a.sun));
+        self.sky_material.set_uniform(
+            "Solar",
+            vec4(
+                light.azimuth,
+                light.altitude,
+                light.daylight,
+                light.twilight,
+            ),
+        );
         self.sky_material.set_uniform(
             "Camera",
             vec4(player.yaw, player.pitch, horizontal_scale, realm_code),
@@ -483,6 +503,7 @@ impl Renderer {
             eye: eye.to_array(),
             fog: rgb(a.horizon).to_array(),
             time,
+            ambient: ambient.to_array(),
         }));
         for (&p, meshes) in &self.meshes {
             if region_distance(p, self.center) <= VIEW && frustum.region(p) {
@@ -492,7 +513,7 @@ impl Renderer {
             }
         }
         gl.end_render_pass();
-        frustum
+        (frustum, ambient)
     }
 
     pub fn outline(pos: Pos, time: f32) {
@@ -510,6 +531,51 @@ impl Drop for Renderer {
         gl.delete_pipeline(self.chunk_pipeline);
         gl.delete_shader(self.chunk_shader);
     }
+}
+
+fn graded_atmosphere(realm: Realm, light: Light) -> (Atmosphere, Vec3) {
+    let mut sky = atmosphere(realm);
+    if realm == Realm::Cinderdeep {
+        let tide = light.daylight;
+        sky.high = color(vec3(0.13, 0.079, 0.13).lerp(rgb(sky.high), tide));
+        sky.horizon = color(vec3(0.27, 0.11, 0.15).lerp(rgb(sky.horizon), tide));
+        return (sky, vec3(tide, tide * 0.96 + 0.04, tide * 0.94 + 0.06));
+    }
+
+    let (zenith, horizon, ground) = match realm {
+        Realm::Lowlands => (
+            vec3(0.037, 0.069, 0.15),
+            vec3(0.12, 0.17, 0.245),
+            vec3(0.066, 0.10, 0.17),
+        ),
+        Realm::Skyreach => (
+            vec3(0.076, 0.065, 0.185),
+            vec3(0.205, 0.164, 0.32),
+            vec3(0.12, 0.145, 0.27),
+        ),
+        Realm::Cinderdeep => unreachable!(),
+    };
+    sky.high = color(zenith.lerp(rgb(sky.high), light.daylight));
+    sky.horizon = color(
+        horizon
+            .lerp(rgb(sky.horizon), light.daylight)
+            .lerp(vec3(0.87, 0.43, 0.31), light.twilight * 0.58),
+    );
+    sky.ground = color(ground.lerp(rgb(sky.ground), light.daylight));
+    sky.sun = color(rgb(sky.sun).lerp(vec3(1.0, 0.58, 0.37), light.twilight * 0.72));
+    let ambient = vec3(0.38, 0.46, 0.65)
+        .lerp(Vec3::ONE, light.daylight)
+        .lerp(vec3(1.03, 0.71, 0.56), 0.49 * light.twilight);
+    (sky, ambient)
+}
+
+fn color(v: Vec3) -> Color {
+    Color::new(v.x, v.y, v.z, 1.0)
+}
+
+pub fn tint(color: Color, ambient: Vec3) -> Color {
+    let rgb = rgb(color) * ambient;
+    Color::new(rgb.x, rgb.y, rgb.z, color.a)
 }
 
 fn rgb(c: Color) -> Vec3 {
@@ -746,6 +812,7 @@ uniform sampler2D Texture;
 uniform vec3 Eye;
 uniform vec3 Fog;
 uniform float Time;
+uniform vec3 Ambient;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
@@ -759,6 +826,8 @@ void main() {
     } else if (light.a > 0.65) {
         ink *= 1.02 + 0.12 * sin(Time * 2.0 + world.x * 0.73 + world.z * 0.61);
     }
+    vec3 grade = light.a > 0.65 ? mix(Ambient, vec3(1.0), 0.82) : Ambient;
+    ink *= grade;
     float d = distance(world, Eye);
     float fog = smoothstep(24.0, 76.0, d);
     gl_FragColor = vec4(mix(ink, Fog, fog * 0.99), 1.0);
@@ -783,6 +852,7 @@ uniform vec3 High;
 uniform vec3 Horizon;
 uniform vec3 Ground;
 uniform vec3 Sun;
+uniform vec4 Solar;
 uniform vec4 Camera;
 uniform float Time;
 varying vec2 plane;
@@ -804,15 +874,33 @@ void main() {
     float azimuth = Camera.x + (plane.x - 0.5) * Camera.z * 1.72;
     vec3 sky = mix(Horizon, High, smoothstep(0.015, 0.67, altitude));
     sky = mix(sky, Ground, smoothstep(0.02, 0.45, -altitude));
-    vec2 sun_delta = vec2(sin(azimuth + 0.32), altitude - 0.27);
+    bool cinder = Camera.w > 0.5 && Camera.w < 1.5;
+    float sun_angle = azimuth - Solar.x;
+    vec2 sun_delta = vec2(sin(sun_angle), altitude - Solar.y);
     float sun_dist = length(sun_delta);
-    float facing_sun = step(0.0, cos(azimuth + 0.32));
-    sky = mix(sky, Sun, facing_sun * (1.0 - smoothstep(0.03, 0.33, sun_dist)) * 0.52);
+    float facing_sun = step(0.0, cos(sun_angle));
+    float above = smoothstep(-0.13, 0.04, Solar.y);
+    sky = mix(sky, Sun, facing_sun * above * (1.0 - smoothstep(0.03, 0.33, sun_dist)) * 0.52);
 
-    float moon_strength = Camera.w > 0.5 && Camera.w < 1.5 ? 0.34 : 0.89;
     vec2 pixel_sun = floor(sun_delta * 188.0) / 188.0;
     float sun = 1.0 - smoothstep(0.042, 0.048, length(pixel_sun));
-    sky = mix(sky, Sun, sun * moon_strength * facing_sun);
+    sky = mix(sky, Sun, sun * (cinder ? 0.34 : 0.89) * facing_sun * above);
+
+    if (!cinder) {
+        float dark = 1.0 - Solar.z;
+        vec2 constellation = vec2(azimuth / 6.2831853 * 224.0, (altitude + 0.1) * 90.0);
+        vec2 cell = floor(constellation);
+        float seed = hash(vec2(mod(cell.x, 224.0), cell.y));
+        vec2 point = fract(constellation) - vec2(0.5, 0.5);
+        float star = step(0.968, seed) * (1.0 - smoothstep(0.06, 0.26, length(point)));
+        float any_stars = smoothstep(0.06, 0.25, altitude) * dark * dark;
+        sky += vec3(0.70, 0.84, 1.0) * star * any_stars * (0.32 + seed * 0.27);
+        vec2 moon_delta = vec2(-sin(sun_angle), altitude + Solar.y * 0.78);
+        float disk = 1.0 - smoothstep(0.030, 0.039, length(moon_delta));
+        float shade = smoothstep(0.030, 0.042, length(moon_delta - vec2(0.017, 0.004)));
+        float moon = disk * mix(0.28, 1.0, shade) * (1.0 - facing_sun) * dark;
+        sky = mix(sky, vec3(0.72, 0.83, 0.98), moon);
+    }
 
     float bands = sin(altitude * 35.0 + sin(azimuth * 2.4) * 1.0);
     vec2 whorl = vec2(azimuth * 9.0 + Time * 0.020, altitude * 31.0);
@@ -822,7 +910,7 @@ void main() {
     if (Camera.w > 1.5) {
         cloud_mask += (1.0 - smoothstep(-0.49, -0.13, altitude)) * 0.82;
     }
-    vec3 cloud_tint = mix(Horizon, Sun, 0.43);
+    vec3 cloud_tint = mix(Horizon, Sun, cinder ? 0.43 : 0.11 + 0.19 * Solar.z + 0.19 * Solar.w);
     sky = mix(sky, cloud_tint, cloud * cloud_mask * 0.65);
     gl_FragColor = vec4(sky, 1.0);
 }

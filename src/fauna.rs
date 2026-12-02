@@ -98,7 +98,7 @@ impl Fauna {
     }
 
     /// Submit opaque wildlife with the scene's 3D camera and default material active.
-    pub fn draw(&self, time: f32) {
+    pub fn draw(&self, time: f32, ambient: Vec3) {
         let Some(site) = self.site else { return };
         let since_tick = self.last_tick.map_or(0.0, |last| time - last);
         let extra = if since_tick.is_finite() {
@@ -113,6 +113,14 @@ impl Fauna {
             rig.assemble(&mut frame.vertices, flight.pose(flight.age + extra));
         }
         if !frame.vertices.is_empty() {
+            if ambient != Vec3::ONE {
+                let ambient = ambient.to_array();
+                for vertex in &mut frame.vertices {
+                    for (color, tint) in vertex.color[..3].iter_mut().zip(ambient) {
+                        *color = (f32::from(*color) * tint).round() as u8;
+                    }
+                }
+            }
             let count = frame.vertices.len() as u16;
             frame.indices.clear();
             frame.indices.extend(0..count);

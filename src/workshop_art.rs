@@ -18,7 +18,7 @@ thread_local! {
 }
 
 /// Submit Workshop details to the active world camera, after the solid terrain.
-pub fn draw(pos: Pos, machine: &Machine, time: f32, phase: f32, atlas: &Atlas) {
+pub fn draw(pos: Pos, machine: &Machine, time: f32, phase: f32, atlas: &Atlas, ambient: Vec3) {
     let origin = Vec3::from_array(pos.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
     let forward = Vec3::from_array(machine.facing.offset().map(|n| n as f32));
     let variation = pos[0].rem_euclid(17) as f32 * 0.67 + pos[2].rem_euclid(13) as f32 * 0.43;
@@ -30,6 +30,7 @@ pub fn draw(pos: Pos, machine: &Machine, time: f32, phase: f32, atlas: &Atlas) {
             origin,
             forward,
             right: Vec3::Y.cross(forward),
+            ambient,
         };
         match machine.kind {
             MachineKind::Runway => runway(&mut detail, machine, time + variation, phase),
@@ -207,6 +208,8 @@ fn kiln(detail: &mut Detail<'_>, machine: &Machine, time: f32) {
         );
     }
     if active {
+        let previous = detail.ambient;
+        detail.ambient = detail.ambient.lerp(Vec3::ONE, 0.79);
         // Heat shows in the cap vents even when another machine covers the door.
         let vent = tint(
             color_u8!(110, 53, 38, 255),
@@ -243,6 +246,7 @@ fn kiln(detail: &mut Detail<'_>, machine: &Machine, time: f32) {
                 ),
             );
         }
+        detail.ambient = previous;
     }
 }
 
@@ -255,6 +259,7 @@ struct Detail<'a> {
     origin: Vec3,
     forward: Vec3,
     right: Vec3,
+    ambient: Vec3,
 }
 
 impl Detail<'_> {
@@ -262,7 +267,11 @@ impl Detail<'_> {
         for i in 0..4 {
             let p = corners[i];
             let world = self.origin + self.right * p.x + Vec3::Y * p.y + self.forward * p.z;
-            self.vertices.push(Vertex::new2(world, uvs[i], colors[i]));
+            self.vertices.push(Vertex::new2(
+                world,
+                uvs[i],
+                crate::render::tint(colors[i], self.ambient),
+            ));
         }
     }
 

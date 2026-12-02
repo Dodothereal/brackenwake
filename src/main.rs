@@ -1,6 +1,7 @@
 mod art;
 mod cache_ui;
 mod close_save;
+mod environment;
 mod equipment;
 mod fauna;
 mod inventory;
@@ -33,7 +34,8 @@ use crate::ui::Hud;
 use crate::vitals::{Exposure, VitalEvent};
 use crate::world::{Block, Pos, Realm};
 
-const SIM_STEP: f32 = 1.0 / 120.0;
+const SIM_HZ: u64 = 120;
+const SIM_STEP: f32 = 1.0 / SIM_HZ as f32;
 const REACH: f32 = 6.0;
 const WORKSHOP_DETAIL_LIMIT: usize = 72;
 const GAME_WIDTH: i32 = 1152;
@@ -547,6 +549,7 @@ impl Live {
         }
         self.chips.retain(|c| c.age < 0.5);
         self.game.workshop_step();
+        self.game.environment_step();
     }
 
     fn recover(&mut self, time: f32) {
@@ -740,10 +743,12 @@ impl Live {
             };
         let realm = self.game.terrain.realm;
         let hit = if focus { self.hit() } else { None };
-        let frustum = self.renderer.draw(&self.game.player, realm, now, bob);
+        let (frustum, ambient) =
+            self.renderer
+                .draw(&self.game.player, realm, self.game.light(), now, bob);
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
-        self.fauna.draw(now);
+        self.fauna.draw(now, ambient);
         let phase = self.game.workshop_phase();
         let coords = self.game.player.position.floor().as_ivec3().to_array();
         let mut fixtures: Vec<_> = self
@@ -761,14 +766,19 @@ impl Live {
             fixtures.truncate(WORKSHOP_DETAIL_LIMIT);
         }
         for (&pos, machine) in fixtures {
-            workshop_art::draw(pos, machine, now, phase, atlas);
+            workshop_art::draw(pos, machine, now, phase, atlas, ambient);
         }
         if let Some(hit) = hit {
             Renderer::outline(hit.block, now);
         }
         for chip in &self.chips {
             let size = (0.5 - chip.age) * 0.18;
-            draw_cube(chip.center, Vec3::splat(size), None, chip.color);
+            draw_cube(
+                chip.center,
+                Vec3::splat(size),
+                None,
+                render::tint(chip.color, ambient),
+            );
         }
         set_default_camera();
         let eye = self.game.player.eye().floor().as_ivec3().to_array();
