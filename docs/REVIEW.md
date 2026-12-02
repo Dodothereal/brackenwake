@@ -14,6 +14,15 @@ For warmed frame timings, run `./target/release/brackenwake --benchmark .review/
 
 The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. Fieldlife adds a lake transect with verified breath depletion and recovery. Outpost continues to a trestle and cache, then checks tool wear and stored supplies after loading the saved expedition. Workshop stages a circuit on a lakeside gallery, stocks three feedstocks, then reloads while a filter is holding the first output. After clearing the filter, it verifies all three products in the receiving cache and places a sample of each material. The final reload checks the placed and stored products. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run `--benchmark-workshop PATH` for 720 frame samples of an operating network with real machine models, fixed-step simulation, and delivered cargo counts. Run the keyboard and mouse controls manually as a separate check on input.
 
+Living Terrain has a separate route and a clear-versus-weather benchmark. The route includes a daylight time-lapse at a fixed lookout, separate shots of all three kinds of precipitation and ground wildlife, and a walking descent from each camp. The replay places a lamp through the same raycast path as normal play and verifies the survey, lamp, clock, and location after reopening each checkpoint.
+
+```sh
+./target/release/brackenwake --capture-terrain .review/living-terrain --encoder ffmpeg
+./target/release/brackenwake --benchmark-terrain .review/weather-times.csv
+```
+
+The weather benchmark samples 120 clear and 120 weather frames per realm after each warm-up. It reports frame interval, fixed-step simulation, CPU draw submission, and weather intensity. Check that cave lighting stays continuous when a lamp is placed or removed across chunk boundaries. Test native controls separately from the replay.
+
 | Evidence | Reviewer checks |
 | --- | --- |
 | PNG and MP4 | Three visually distinct original realms, legible Field Kit, responsive harvesting and placement feedback, motion during travel, particles or ambient movement visible at normal speed. |
@@ -31,3 +40,4 @@ The reference is the stable desktop line, Java Edition 26.3. These official page
 - [Official stable-release index](https://feedback.minecraft.net/hc/en-us/sections/360001186971-Release-Changelogs)
 - [Official Basalt Deltas visual reference](https://www.minecraft.net/en-us/article/around-block--basalt-deltas)
 - [Official End Highlands visual reference](https://www.minecraft.net/en-us/article/around-block--end-highlands)
+- [Official Dripstone Caves visual reference](https://www.minecraft.net/en-us/article/around-block--dripstone-caves)

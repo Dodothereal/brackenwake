@@ -11,12 +11,38 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl-dev libx11-dev libxi-dev
+        run: sudo apt-get update && sudo apt-get install -y libgl-dev libx11-dev libxi-dev xvfb
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
+      - name: Run the Linux terrain replay
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        timeout-minutes: 8
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a ./target/release/brackenwake --capture-terrain "$RUNNER_TEMP/living-terrain-smoke"
+      - name: Upload the checked Linux executable
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brackenwake-linux-amd64
+          path: target/release/brackenwake
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify the Windows command-line entry point
+        if: runner.os == 'Windows'
+        run: .\target\release\brackenwake.exe --help
+      - name: Upload the checked Windows executable
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brackenwake-windows-amd64
+          path: target/release/brackenwake.exe
+          if-no-files-found: error
+          retention-days: 7
