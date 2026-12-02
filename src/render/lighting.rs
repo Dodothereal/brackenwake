@@ -19,6 +19,24 @@ const NEIGHBORS: [isize; 6] = [
 ];
 const _: () = assert!(LIGHT_REACH < SIDE - 1);
 
+const LIGHT_CURVES: [[u8; 4 * MAX_LIGHT as usize + 1]; 4] = light_curves();
+
+const fn light_curves() -> [[u8; 4 * MAX_LIGHT as usize + 1]; 4] {
+    let mut curves = [[0; 4 * MAX_LIGHT as usize + 1]; 4];
+    let mut neighbors = 0;
+    while neighbors < curves.len() {
+        let divisor = (neighbors + 1) * MAX_LIGHT as usize;
+        let mut sum = 0;
+        while sum <= divisor {
+            let intensity = sum as f32 / divisor as f32;
+            curves[neighbors][sum] = (intensity * intensity * 255.0 + 0.5) as u8;
+            sum += 1;
+        }
+        neighbors += 1;
+    }
+    curves
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Emission {
     Warm(u8),
@@ -251,6 +269,10 @@ impl LightField {
             + (y - MIN_Y + 1) as usize
     }
 
+    pub(super) const fn stride([x, y, z]: Pos) -> isize {
+        x as isize * HEIGHT as isize + y as isize + z as isize * Z_STRIDE as isize
+    }
+
     #[inline]
     pub(super) fn block(&self, cell: usize) -> Block {
         self.blocks[cell]
@@ -273,8 +295,8 @@ impl LightField {
         };
         let open_diagonal = open_diagonal && (open_a || open_b);
         let ao = 1.0 - 0.125 * f32::from(occlusion);
-        let divisor = (1 + u16::from(open_a) + u16::from(open_b) + u16::from(open_diagonal))
-            * u16::from(MAX_LIGHT);
+        let curve =
+            &LIGHT_CURVES[usize::from(open_a) + usize::from(open_b) + usize::from(open_diagonal)];
         let channel = |levels: &Levels| {
             let values = &levels.values;
             let sum = u16::from(values[face])
@@ -283,8 +305,7 @@ impl LightField {
                 + u16::from(values[diagonal]) * u16::from(open_diagonal);
             // Square the normalized levels so deep shadows and the ends of
             // pools fade gradually, with full precision near darkness.
-            let intensity = f32::from(sum) / f32::from(divisor);
-            (intensity * intensity * 255.0 + 0.5) as u8
+            curve[sum as usize]
         };
         (
             ao,

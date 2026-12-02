@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,15 @@ pub struct MeshArea {
     changes: [Option<Arc<HashMap<Pos, Block>>>; 9],
 }
 
+fn mesh_neighbors(center: Region) -> [Region; 9] {
+    std::array::from_fn(|i| {
+        [
+            center[0] + (i % 3) as i32 - 1,
+            center[1] + (i / 3) as i32 - 1,
+        ]
+    })
+}
+
 impl MeshArea {
     pub fn read_column(&self, x: i32, z: i32) -> [Block; world::HEIGHT] {
         let dx = x.div_euclid(world::SIDE);
@@ -157,13 +167,50 @@ impl Terrain {
         });
     }
 
-    pub fn mesh_area(&mut self, center: Region) -> MeshArea {
-        let regions: [Region; 9] = std::array::from_fn(|i| {
-            [
-                center[0] + (i % 3) as i32 - 1,
-                center[1] + (i / 3) as i32 - 1,
-            ]
+    pub fn prepare_mesh_areas(&mut self, centers: &[Region]) {
+        let mut missing = Vec::new();
+        for region in centers.iter().copied().flat_map(mesh_neighbors) {
+            if !self.chunks.contains_key(&region) && !missing.contains(&region) {
+                missing.push(region);
+            }
+        }
+        let workers = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        if missing.len() < 5 || workers == 1 {
+            for region in missing {
+                self.prepare(region);
+            }
+            return;
+        }
+
+        // The arrival neighborhoods overlap. Generate every missing base tile once.
+        let (seed, realm, version) = (self.seed, self.realm, self.generator);
+        let generate = |bucket: &[Region]| {
+            bucket
+                .iter()
+                .map(|&region| {
+                    let chunk = world::generate_versioned(seed, realm, region, version);
+                    (region, Arc::new(chunk))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut buckets = missing.chunks(missing.len().div_ceil(workers));
+        thread::scope(|scope| {
+            let first = buckets.next().expect("missing arrival tiles");
+            let jobs: Vec<_> = buckets
+                .map(|bucket| scope.spawn(move || generate(bucket)))
+                .collect();
+            self.chunks.extend(generate(first));
+            for job in jobs {
+                self.chunks
+                    .extend(job.join().expect("arrival tile generation failed"));
+            }
         });
+    }
+
+    pub fn mesh_area(&mut self, center: Region) -> MeshArea {
+        let regions = mesh_neighbors(center);
         let tiles = regions.map(|region| {
             self.prepare(region);
             Arc::clone(&self.chunks[&region])
@@ -215,16 +262,22 @@ impl Terrain {
     pub fn weather_ceiling(&self, x: i32, z: i32) -> Option<i32> {
         let region = world::region_at([x, 0, z]);
         let chunk = self.chunks.get(&region)?;
-        let edits = self.edits.get(&(self.realm, region));
         let local_x = x.rem_euclid(world::SIDE);
         let local_z = z.rem_euclid(world::SIDE);
-        (world::MIN_Y..world::MAX_Y).rev().find(|&y| {
-            edits
-                .and_then(|edits| edits.get(&[x, y, z]))
-                .copied()
-                .unwrap_or_else(|| chunk.get(local_x, y, local_z))
-                .opaque()
-        })
+        let column = chunk.column_blocks(local_x, local_z);
+        let roof = if let Some(edits) = self
+            .edits
+            .get(&(self.realm, region))
+            .filter(|edits| !edits.is_empty())
+        {
+            column.iter().enumerate().rposition(|(layer, &base)| {
+                let position = [x, world::MIN_Y + layer as i32, z];
+                edits.get(&position).copied().unwrap_or(base).opaque()
+            })
+        } else {
+            column.iter().rposition(|block| block.opaque())
+        };
+        roof.map(|layer| world::MIN_Y + layer as i32)
     }
 
     pub fn enter(&mut self, realm: Realm) {
@@ -994,6 +1047,31 @@ mod tests {
         terrain.enter(Realm::Skyreach);
         assert_eq!(first.sample(pos), Block::Lamp);
     }
+
+    #[test]
+    fn arrival_preparation_reuses_tiles_and_preserves_legacy_edits() {
+        let mut terrain = Terrain::with_generator(DEFAULT_SEED, Realm::Cinderdeep, 1);
+        let position = [-1, 21, 0];
+        let edited = world::region_at(position);
+        terrain.set(position, Block::Lamp);
+        let existing = Arc::clone(&terrain.chunks[&edited]);
+        terrain.prepare_mesh_areas(&[[0, 0], [0, -1], [-1, 0], [-1, -1]]);
+
+        assert_eq!(terrain.chunks.len(), 16);
+        assert!(Arc::ptr_eq(&existing, &terrain.chunks[&edited]));
+        assert_eq!(terrain.mesh_area([0, 0]).sample(position), Block::Lamp);
+        let corner = [1, -2];
+        let expected = world::generate_versioned(DEFAULT_SEED, Realm::Cinderdeep, corner, 1);
+        for z in 0..world::SIDE {
+            for x in 0..world::SIDE {
+                assert_eq!(
+                    terrain.chunks[&corner].column_blocks(x, z),
+                    expected.column_blocks(x, z)
+                );
+            }
+        }
+    }
+
     #[test]
     fn workshop_reload_restores_its_clock_and_compiles_empty_cache_endpoints() {
         use crate::inventory::Stack;

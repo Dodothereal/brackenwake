@@ -78,6 +78,21 @@ const FACES: [Face; 6] = [
     },
 ];
 
+const LIGHT_OFFSETS: [[isize; 3]; FACES.len()] = {
+    let mut offsets = [[0; 3]; FACES.len()];
+    let mut i = 0;
+    while i < FACES.len() {
+        let face = &FACES[i];
+        offsets[i] = [
+            LightField::stride(face.normal),
+            LightField::stride(face.u),
+            LightField::stride(face.v),
+        ];
+        i += 1;
+    }
+    offsets
+};
+
 struct Atmosphere {
     high: Color,
     horizon: Color,
@@ -279,7 +294,8 @@ pub struct Renderer {
     edited: HashSet<Region>,
     edit_batch: Option<EditBatch>,
     worker: MeshWorker,
-    sync_field: Option<LightField>,
+    // Arrivals reuse the light workspaces and their propagation queues.
+    sync_fields: [Option<LightField>; 4],
     pending: HashMap<Region, u64>,
     next_id: u64,
     chunk_shader: ShaderId,
@@ -358,7 +374,7 @@ impl Renderer {
             edited: HashSet::new(),
             edit_batch: None,
             worker: MeshWorker::new(),
-            sync_field: None,
+            sync_fields: std::array::from_fn(|_| None),
             pending: HashMap::new(),
             next_id: 0,
             chunk_shader,
@@ -400,22 +416,26 @@ impl Renderer {
         let first = arrival_regions(player.position, player.direction());
         self.center = first[0];
         let texture = atlas.texture.raw_miniquad_id();
-        let areas: Vec<_> = first
+        let regions: Vec<_> = first
             .into_iter()
             .filter(|region| !self.meshes.contains_key(region))
-            .map(|region| (region, terrain.mesh_area(region)))
             .collect();
-        let mut areas = areas.into_iter();
+        terrain.prepare_mesh_areas(&regions);
+        let mut areas = regions
+            .into_iter()
+            .map(|region| (region, terrain.mesh_area(region)));
         let Some((center, area)) = areas.next() else {
             return;
         };
-        let field = self.sync_field.get_or_insert_with(LightField::new);
+        let [first_field, remaining_fields @ ..] = &mut self.sync_fields;
+        let field = first_field.get_or_insert_with(LightField::new);
         let chunks = thread::scope(|scope| {
             let jobs: Vec<_> = areas
-                .map(|(region, area)| {
+                .zip(remaining_fields)
+                .map(|((region, area), scratch)| {
                     scope.spawn(move || {
-                        let mut field = LightField::new();
-                        (region, build_meshes(&area, region, &mut field))
+                        let field = scratch.get_or_insert_with(LightField::new);
+                        (region, build_meshes(&area, region, field))
                     })
                 })
                 .collect();
@@ -517,7 +537,7 @@ impl Renderer {
     }
 
     fn rebuild(&mut self, terrain: &mut Terrain, region: Region, texture: mq::TextureId) {
-        let field = self.sync_field.get_or_insert_with(LightField::new);
+        let field = self.sync_fields[0].get_or_insert_with(LightField::new);
         let meshes = build_meshes(&terrain.mesh_area(region), region, field);
         self.install(region, meshes, texture);
     }
@@ -938,15 +958,16 @@ fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
     let mut mesh = Mesh::default();
     for z in 0..world::SIDE {
         for x in 0..world::SIDE {
-            for y in world::MIN_Y..world::MAX_Y {
+            let base = LightField::index([x, world::MIN_Y, z]);
+            for (layer, y) in (world::MIN_Y..world::MAX_Y).enumerate() {
                 let p = [x, y, z];
-                let block = field.block(LightField::index(p));
+                let cell = base + layer;
+                let block = field.block(cell);
                 if block == Block::Air {
                     continue;
                 }
-                for face in &FACES {
-                    let adjacent = add(p, face.normal);
-                    let adjacent_cell = LightField::index(adjacent);
+                for (face, [normal, u_offset, v_offset]) in FACES.iter().zip(LIGHT_OFFSETS) {
+                    let adjacent_cell = cell.wrapping_add_signed(normal);
                     let other = field.block(adjacent_cell);
                     if !face_visible(block, other) {
                         continue;
@@ -966,8 +987,7 @@ fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
                     } else {
                         0
                     };
-                    let ripple_surface =
-                        fluid && field.block(LightField::index([x, y + 1, z])) == Block::Air;
+                    let ripple_surface = fluid && field.block(cell + 1) == Block::Air;
                     let index = mesh.vertices.len() as u16;
                     for (n, (u, v)) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
                         let corner = add(start, add(scale(face.u, u), scale(face.v, v)));
@@ -975,14 +995,13 @@ fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
                         if ripple_surface && corner[1] > y {
                             vertex.y -= 0.16;
                         }
-                        let first = add(adjacent, scale(face.u, 2 * u - 1));
-                        let second = add(adjacent, scale(face.v, 2 * v - 1));
-                        let diagonal = add(first, scale(face.v, 2 * v - 1));
+                        let du = u_offset * (2 * u - 1) as isize;
+                        let dv = v_offset * (2 * v - 1) as isize;
                         let (ao, [sky, warm, cool]) = field.corner(
                             adjacent_cell,
-                            LightField::index(first),
-                            LightField::index(second),
-                            LightField::index(diagonal),
+                            adjacent_cell.wrapping_add_signed(du),
+                            adjacent_cell.wrapping_add_signed(dv),
+                            adjacent_cell.wrapping_add_signed(du + dv),
                         );
                         let shade = if emitting {
                             0.95 * face.light.sqrt()

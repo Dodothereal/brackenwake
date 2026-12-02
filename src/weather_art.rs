@@ -131,6 +131,7 @@ impl WeatherArt {
         let first = ((eye - extent - translation) / cell).floor().as_i64vec3();
         let last = ((eye + extent - translation) / cell).floor().as_i64vec3();
         let salt = terrain.seed ^ field.salt;
+        let flutters = kind != WeatherKind::Rain;
         let mut count = 0;
 
         for z in first.z..=last.z {
@@ -148,13 +149,17 @@ impl WeatherArt {
                     );
                     let base = DVec3::new(x as f64, y as f64, z as f64);
                     let center = ((base + jitter) * cell + translation).as_vec3();
+                    // Ash and spindrift never flutter more than half a voxel.
+                    if flutters && !frame.in_view(center, 0.51) {
+                        continue;
+                    }
                     let seed = bits.rotate_right(32);
                     let (center, flutter) = frame.flutter(kind, center, seed);
                     let delta = center - frame.eye;
                     let distance_sq = delta.length_squared();
                     let field_edge = delta.xz().length_squared() / (RADIUS * RADIUS)
                         + delta.y * delta.y / (HEIGHT * HEIGHT);
-                    if field_edge >= 1.0 || !frame.in_view(center) {
+                    if field_edge >= 1.0 || !frame.in_view(center, 0.0) {
                         continue;
                     }
                     let opacity = presence
@@ -246,10 +251,12 @@ struct Frame {
 }
 
 impl Frame {
-    fn in_view(&self, center: Vec3) -> bool {
+    fn in_view(&self, center: Vec3, extra: f32) -> bool {
         let point = center.extend(1.0);
         // Allow room for the tip of a streak beyond its center.
-        self.sides.iter().all(|side| side.dot(point) >= -0.75)
+        self.sides
+            .iter()
+            .all(|side| side.dot(point) >= -(0.75 + extra))
     }
 
     fn flutter(&self, kind: WeatherKind, center: Vec3, seed: u64) -> (Vec3, f32) {
