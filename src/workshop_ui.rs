@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::inventory::{BELT, Inventory, SLOTS, Stack, valid_stack};
-use crate::workshop::{FIRINGS, Facing, Firing, Machine, MachineKind, Slot};
+use crate::workshop::{FIRINGS, Facing, Firing, Machine, MachineKind, RunwaySupply, Slot};
 use crate::world::Block;
 
 const CYPRESS: Color = Color::new(0.054, 0.091, 0.079, 0.99);
@@ -287,7 +289,7 @@ fn click_at(machine: &mut Machine, kit: &mut Inventory, pointer: Vec2, shift: bo
     }
 }
 
-pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas) {
+pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: RunwaySupply) {
     prepare_text();
     let viewport = vec2(screen_width(), screen_height());
     let c = Canvas::panel(viewport);
@@ -298,21 +300,6 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas) {
     if let Some(index) = BELT_KEYS.into_iter().position(is_key_pressed) {
         kit.selected = index;
     }
-    if left || right {
-        click_at(machine, kit, pointer, shift, right && !left);
-    }
-    paint(c, viewport, pointer, machine, kit, atlas, shift);
-}
-
-fn paint(
-    c: Canvas,
-    viewport: Vec2,
-    pointer: Vec2,
-    machine: &Machine,
-    kit: &Inventory,
-    atlas: &Atlas,
-    shift: bool,
-) {
     draw_rectangle(
         0.0,
         0.0,
@@ -322,7 +309,7 @@ fn paint(
     );
     let kiln = machine.kind == MachineKind::Kiln;
     draw_frame(c, atlas, machine.kind.block());
-    draw_payload(c, machine, kiln);
+    draw_payload(c, machine, kiln, supply);
     draw_stock(c, kit);
     draw_settings(c, pointer, machine, kit, atlas, kiln);
     let mut hovered = None;
@@ -336,6 +323,10 @@ fn paint(
     draw_readout(c, atlas, hovered, machine, kit, shift);
     if let Some(stack) = kit.cursor {
         draw_held(c, atlas, viewport, pointer, hovered, stack);
+    }
+    // Paint the machine and its supply from the same state before applying a click.
+    if left || right {
+        click_at(machine, kit, pointer, shift, right && !left);
     }
 }
 
@@ -448,13 +439,14 @@ fn firing(machine: &Machine) -> Option<&'static Firing> {
     FIRINGS.iter().find(|recipe| recipe.input == feed.block)
 }
 
-fn draw_payload(c: Canvas, machine: &Machine, kiln: bool) {
+fn draw_payload(c: Canvas, machine: &Machine, kiln: bool, supply: RunwaySupply) {
     c.plate(PAYLOAD, SPRUCE, BRASS);
     c.text("Payload", 34.0, 112.0, 26, PARCHMENT);
-    let (state, detail, ink) = if kiln {
-        kiln_state(machine)
+    let (state, detail, guidance, ink) = if kiln {
+        let (state, detail, ink) = kiln_state(machine);
+        (state, Cow::Borrowed(detail), None, ink)
     } else {
-        runway_state(machine)
+        runway_state(machine, supply)
     };
     let cap_width = text_width(state, 16) + 24.0;
     let cap = Rect::new(426.0 - cap_width, 93.0, cap_width, 25.0);
@@ -491,8 +483,8 @@ fn draw_payload(c: Canvas, machine: &Machine, kiln: bool) {
         arrow(c, 263.0, 297.0, 173.0, ink);
     }
 
-    c.text(detail, 34.0, 223.0, 17, PARCHMENT);
     if kiln {
+        c.text(&detail, 34.0, 223.0, 17, PARCHMENT);
         let progress = machine.progress().clamp(0.0, 1.0);
         c.right(&format!("{:.0}%", progress * 100.0), 426.0, 223.0, 16, ink);
         let track = Rect::new(34.0, 231.0, 392.0, 7.0);
@@ -506,6 +498,11 @@ fn draw_payload(c: Canvas, machine: &Machine, kiln: bool) {
             let x = track.x + track.w * f32::from(step) / f32::from(ticks);
             c.line(vec2(x, track.y), vec2(x, track.bottom()), SPRUCE);
         }
+    } else {
+        c.fit(&detail, 34.0, 223.0, 17, 392.0, PARCHMENT);
+        if let Some(guidance) = guidance {
+            c.text(guidance, 34.0, 242.0, 16, MUTED);
+        }
     }
 }
 
@@ -515,33 +512,62 @@ fn arrow(c: Canvas, left: f32, right: f32, y: f32, ink: Color) {
     c.line(vec2(right - 7.0, y + 5.0), vec2(right, y), ink);
 }
 
-fn runway_state(machine: &Machine) -> (&'static str, &'static str, Color) {
-    if machine.throughput() {
-        (
+fn runway_state(
+    machine: &Machine,
+    supply: RunwaySupply,
+) -> (&'static str, Cow<'static, str>, Option<&'static str>, Color) {
+    let (state, detail, ink) = match (machine.stack(Slot::Output), supply) {
+        (None, RunwaySupply::Rejected { stack, filter }) => {
+            return (
+                "Filter blocked",
+                format!(
+                    "{} x{} rejected by {}",
+                    stack.block.name(),
+                    stack.count,
+                    filter.name()
+                )
+                .into(),
+                Some("Clear the filter or set it to match."),
+                AMBER,
+            );
+        }
+        _ if machine.throughput() => (
             "Transferring",
             "Cargo moved during the latest workshop tick",
             TEAL,
-        )
-    } else if let Some(stack) = machine.stack(Slot::Output) {
-        if !valid_stack(Stack {
-            count: stack.count.saturating_add(1),
-            ..stack
-        }) {
+        ),
+        (Some(stack), _)
+            if !valid_stack(Stack {
+                count: stack.count.saturating_add(1),
+                ..stack
+            }) =>
+        {
             (
                 "Cargo full",
                 "Needs a compatible receiver with space",
                 AMBER,
             )
-        } else {
-            (
-                "Cargo queued",
-                "Transfers when a receiver ahead can take it",
-                TEAL,
-            )
         }
-    } else {
-        ("Ready", "Load cargo by hand or connect a source", MUTED)
-    }
+        (Some(_), _) => (
+            "Cargo queued",
+            "Transfers when a receiver ahead can take it",
+            TEAL,
+        ),
+        (None, RunwaySupply::Available) => (
+            "Intake ready",
+            "Compatible cargo is queued at the intake",
+            TEAL,
+        ),
+        (None, RunwaySupply::Waiting) => (
+            "Awaiting supply",
+            "Connected source has no cargo ready",
+            MUTED,
+        ),
+        (None, RunwaySupply::Disconnected) => {
+            ("Ready", "Load cargo by hand or connect a source", MUTED)
+        }
+    };
+    (state, detail.into(), None, ink)
 }
 
 fn kiln_state(machine: &Machine) -> (&'static str, &'static str, Color) {
@@ -827,4 +853,46 @@ fn draw_held(
     card.icon(atlas, stack.block, 23.0, 27.0, 29.0);
     card.text("IN HAND", 45.0, 20.0, 14, AMBER);
     card.text(&value, 45.0, 40.0, 18, PARCHMENT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{storage::Cache, workshop, world::Realm};
+    use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn runway_status_shows_current_rejection_when_cargo_is_empty() {
+        let pos = [0, 0, 0];
+        let mut machine = Machine::new(MachineKind::Runway, Facing::North);
+        machine.filter = Some(Block::Glaze);
+        let rejected = RunwaySupply::Rejected {
+            stack: Stack {
+                block: Block::Brick,
+                count: 2,
+            },
+            filter: Block::Glaze,
+        };
+        let mut kit = Inventory::starter();
+        kit.cursor = Some(Stack {
+            block: Block::Glaze,
+            count: 1,
+        });
+        machine.click(Slot::Output, &mut kit, false);
+        assert_eq!(runway_state(&machine, rejected).0, "Cargo queued");
+
+        let mut cells = BTreeMap::from([(pos, machine)]);
+        let realm = Realm::Lowlands;
+        let mut caches = HashMap::from([((realm, [0, 0, 1]), Cache::default())]);
+        assert!(workshop::pulse(realm, &mut cells, &mut caches));
+        let machine = &cells[&pos];
+        assert_eq!(
+            runway_state(machine, RunwaySupply::Disconnected).0,
+            "Transferring"
+        );
+        let (title, detail, guidance, _) = runway_state(machine, rejected);
+        assert_eq!(title, "Filter blocked");
+        assert_eq!(detail, "Brick x2 rejected by Blue Glaze");
+        assert_eq!(guidance, Some("Clear the filter or set it to match."));
+    }
 }

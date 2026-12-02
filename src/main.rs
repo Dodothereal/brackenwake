@@ -635,8 +635,9 @@ impl Live {
                 }
             }
             Panel::Machine(pos, _) => {
+                let supply = self.game.runway_supply(pos);
                 if let Some((machine, kit)) = self.game.machine_inventory(pos) {
-                    workshop_ui::draw(machine, kit, atlas);
+                    workshop_ui::draw(machine, kit, atlas, supply);
                 }
             }
             Panel::Trestle(_) => {

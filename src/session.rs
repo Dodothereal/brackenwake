@@ -12,7 +12,7 @@ use crate::inventory::Inventory;
 use crate::player::{Hit, Player, raycast};
 use crate::storage::Cache;
 use crate::vitals::Vitals;
-use crate::workshop::{self, Facing, Machine, MachineKind};
+use crate::workshop::{self, Facing, Machine, MachineKind, RunwaySupply};
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
@@ -329,6 +329,15 @@ impl Expedition {
     pub fn machine_inventory(&mut self, pos: Pos) -> Option<(&mut Machine, &mut Inventory)> {
         let machine = self.workshop.get_mut(&self.terrain.realm)?.get_mut(&pos)?;
         Some((machine, &mut self.inventory))
+    }
+
+    pub fn runway_supply(&self, pos: Pos) -> RunwaySupply {
+        let realm = self.terrain.realm;
+        self.workshop
+            .get(&realm)
+            .map_or(RunwaySupply::Disconnected, |cells| {
+                workshop::runway_supply(realm, pos, cells, &self.caches)
+            })
     }
 
     pub fn nearby_machines(
@@ -800,6 +809,7 @@ mod tests {
         let (machine, _) = game.machine_inventory(runway).unwrap();
         machine.facing = Facing::West;
         machine.filter = Some(Block::Clay);
+        assert_eq!(game.runway_supply(runway), RunwaySupply::Waiting);
         game.cache_inventory(source).unwrap().0.slots[0] = Some(Stack {
             block: Block::Clay,
             count: 2,
@@ -811,6 +821,7 @@ mod tests {
 
         let mut loaded = Expedition::load(&file).unwrap();
         assert_eq!(loaded.workshop_phase(), 0.5);
+        assert_eq!(loaded.runway_supply(runway), RunwaySupply::Available);
         for _ in 0..15 {
             loaded.workshop_step();
         }
@@ -836,6 +847,7 @@ mod tests {
         );
 
         loaded.travel(Realm::Cinderdeep);
+        assert_eq!(loaded.runway_supply(runway), RunwaySupply::Disconnected);
         for _ in 0..120 {
             loaded.workshop_step();
         }

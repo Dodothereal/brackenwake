@@ -7,7 +7,7 @@ use crate::art::Atlas;
 use crate::inventory::{BELT, Stack};
 use crate::player::Hit;
 use crate::session::Expedition;
-use crate::workshop::{Facing, Slot};
+use crate::workshop::{Facing, RunwaySupply, Slot};
 use crate::world::{Block, Pos};
 use crate::{Live, Panel};
 
@@ -147,6 +147,26 @@ impl Sequence {
                     frame,
                     "blocked and reloaded",
                     "two bricks held in kiln and output filter survived restart",
+                )?;
+            }
+            156 => {
+                if live.game.runway_supply(outlet)
+                    != (RunwaySupply::Rejected {
+                        stack: Stack {
+                            block: Block::Brick,
+                            count: 2,
+                        },
+                        filter: Block::Glaze,
+                    })
+                {
+                    return Err("outlet failed to diagnose the queued brick and filter".into());
+                }
+                log(
+                    trace,
+                    live,
+                    frame,
+                    "diagnose filter",
+                    "outlet identified two queued bricks rejected by the Blue Glaze filter",
                 )?;
             }
             161 => {

@@ -69,6 +69,14 @@ pub enum Slot {
     Output,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunwaySupply {
+    Disconnected,
+    Waiting,
+    Available,
+    Rejected { stack: Stack, filter: Block },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Firing {
     pub input: Block,
@@ -253,9 +261,15 @@ impl Machine {
         }
     }
 
+    fn can_receive_from(&self, at: Pos, from: Pos) -> bool {
+        self.kind != MachineKind::Runway || self.facing.neighbor(at, 1) != Some(from)
+    }
+
     fn receive(&mut self, at: Pos, from: Pos, block: Block) -> bool {
+        if !self.can_receive_from(at, from) {
+            return false;
+        }
         let slot = match self.kind {
-            MachineKind::Runway if self.facing.neighbor(at, 1) == Some(from) => return false,
             MachineKind::Runway => Slot::Output,
             MachineKind::Kiln if is_fuel(block) => Slot::Fuel,
             MachineKind::Kiln => Slot::Feed,
@@ -336,6 +350,53 @@ fn remove_one(slot: &mut Option<Stack>) {
     stack.count -= 1;
     if stack.count == 0 {
         *slot = None;
+    }
+}
+
+/// Inspect the current queues of sources that can feed the runway.
+pub fn runway_supply(
+    realm: Realm,
+    pos: Pos,
+    cells: &BTreeMap<Pos, Machine>,
+    caches: &HashMap<(Realm, Pos), Cache>,
+) -> RunwaySupply {
+    let Some(runway) = cells.get(&pos).filter(|m| m.kind == MachineKind::Runway) else {
+        return RunwaySupply::Disconnected;
+    };
+
+    // Visit machine outputs in pulse order, followed by rear cache slots.
+    let machine_outputs = [Facing::East, Facing::South, Facing::North, Facing::West]
+        .into_iter()
+        .filter_map(|direction| {
+            let from = direction.neighbor(pos, 1)?;
+            let source = cells.get(&from)?;
+            (source.facing.neighbor(from, 1) == Some(pos) && runway.can_receive_from(pos, from))
+                .then_some(source.output)
+        });
+    let cache_slots = runway
+        .facing
+        .neighbor(pos, -1)
+        .and_then(|behind| caches.get(&(realm, behind)))
+        .into_iter()
+        .flat_map(|cache| cache.slots.iter().copied());
+
+    let mut connected = false;
+    let mut rejected = None;
+    for candidate in machine_outputs.chain(cache_slots) {
+        connected = true;
+        if let Some(stack) = candidate.filter(|&stack| valid_stack(stack)) {
+            if runway.accepts(Slot::Output, stack.block) {
+                return RunwaySupply::Available;
+            }
+            rejected.get_or_insert(stack);
+        }
+    }
+    if let Some((stack, filter)) = rejected.zip(runway.filter) {
+        RunwaySupply::Rejected { stack, filter }
+    } else if connected {
+        RunwaySupply::Waiting
+    } else {
+        RunwaySupply::Disconnected
     }
 }
 
@@ -603,6 +664,97 @@ mod tests {
         assert!(!pulse(REALM, &mut cells, &mut caches));
         assert!(!cells[&ORIGIN].throughput());
         assert!(caches[&(Realm::Skyreach, front)].is_empty());
+    }
+
+    #[test]
+    fn runway_supply_reports_the_rejected_kiln_output_until_the_filter_is_cleared() {
+        let rear = [0, 0, -1];
+        let mut outlet = runway(Facing::North, None);
+        outlet.filter = Some(Block::Glaze);
+        let mut cells = BTreeMap::from([(ORIGIN, outlet), (rear, kiln(Block::Clay, Block::Log))]);
+        let mut caches = HashMap::new();
+
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Waiting
+        );
+        for _ in 0..FIRINGS[0].ticks {
+            assert!(pulse(REALM, &mut cells, &mut caches));
+        }
+        let before = cells.clone();
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Rejected {
+                stack: stack(Block::Brick, 2).unwrap(),
+                filter: Block::Glaze,
+            }
+        );
+        assert_eq!(cells, before);
+        assert!(cells[&ORIGIN].empty());
+
+        cells.get_mut(&ORIGIN).unwrap().filter = None;
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Available
+        );
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        assert_eq!(cells[&ORIGIN].output, stack(Block::Brick, 1));
+        assert_eq!(cells[&rear].output, stack(Block::Brick, 1));
+    }
+
+    #[test]
+    fn runway_supply_uses_only_valid_intakes_and_checks_all_connected_sources() {
+        let (left, right, rear, front) = ([-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]);
+        let mut outlet = runway(Facing::North, None);
+        outlet.filter = Some(Block::Glaze);
+        let glaze = stack(Block::Glaze, 1);
+        let brick = stack(Block::Brick, 2);
+        let mut cells = BTreeMap::from([
+            (ORIGIN, outlet),
+            (left, runway(Facing::North, brick)),
+            (front, runway(Facing::South, glaze)),
+        ]);
+        let mut source = Cache::default();
+        source.slots[0] = glaze;
+        let mut caches = HashMap::from([
+            ((REALM, right), source.clone()),
+            ((Realm::Skyreach, rear), source),
+        ]);
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Disconnected
+        );
+
+        cells.get_mut(&left).unwrap().facing = Facing::West;
+        let mut source = Cache::default();
+        source.slots[0] = stack(Block::Dirt, 3);
+        caches.insert((REALM, rear), source);
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Rejected {
+                stack: brick.unwrap(),
+                filter: Block::Glaze,
+            }
+        );
+
+        cells.insert(right, runway(Facing::East, glaze));
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Available
+        );
+        cells.remove(&right);
+        caches.get_mut(&(REALM, rear)).unwrap().slots[3] = glaze;
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Available
+        );
+
+        cells.remove(&left);
+        caches.insert((REALM, rear), Cache::default());
+        assert_eq!(
+            runway_supply(REALM, ORIGIN, &cells, &caches),
+            RunwaySupply::Waiting
+        );
     }
 
     #[test]

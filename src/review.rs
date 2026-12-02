@@ -35,9 +35,10 @@ const MARKS: &[(usize, &str)] = &[
     (541, "12-workshop-gallery"),
     (575, "13-kiln-controls"),
     (650, "14-blocked-firing"),
-    (691, "15-runway-filter"),
-    (850, "16-workshop-delivery"),
-    (885, "17-fired-materials"),
+    (676, "15-blocked-runway"),
+    (691, "16-runway-transfer"),
+    (850, "17-workshop-delivery"),
+    (885, "18-fired-materials"),
 ];
 
 pub async fn record(
