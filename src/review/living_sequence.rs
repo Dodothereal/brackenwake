@@ -449,18 +449,41 @@ async fn walk_cave(
         )
         .await?;
     }
-    if realm == Realm::Cinderdeep {
-        live.game.inventory.selected = carried;
-        live.notify("Carried lamp / light for the descent", film.time());
-        film.note(
-            live,
-            "carry a lamp",
-            "the equipped lamp lights the path through Red Sill",
-        )?;
-    }
+    let first_bend = (realm == Realm::Cinderdeep)
+        .then(|| {
+            cave.waypoints
+                .windows(2)
+                .position(|pair| pair[0][0] != pair[1][0])
+        })
+        .flatten()
+        .map(|from| from + 1);
     for (step, &pos) in cave.waypoints.iter().enumerate().skip(1) {
+        if first_bend == Some(step) {
+            aim(live, feet(pos) + Vec3::Y * 0.1);
+            film.frame(
+                live,
+                atlas,
+                Movement::default(),
+                Some("21-red-sill-marked-descent"),
+            )
+            .await?;
+        }
         walk_to(film, live, atlas, cave.name, pos).await?;
-        if realm == Realm::Cinderdeep && step == 11 {
+        if first_bend == Some(step) {
+            film.note(
+                live,
+                "followed the tread lights",
+                "the belt lamp stayed stowed through the first turn",
+            )?;
+            live.game.inventory.selected = carried;
+            live.notify("Carried lamp / light for the descent", film.time());
+            film.note(
+                live,
+                "carry a lamp",
+                "the equipped lamp lights the lower passage",
+            )?;
+        }
+        if first_bend.is_some_and(|bend| step == bend + 2) {
             film.frame(
                 live,
                 atlas,
