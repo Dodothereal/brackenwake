@@ -1,4 +1,5 @@
 mod art;
+mod close_save;
 mod fauna;
 mod inventory;
 mod player;
@@ -184,12 +185,28 @@ async fn run(game: Expedition, settings: Options) {
     let mut metrics = false;
     let mut pending_jump = false;
     let mut last_capture = false;
+    let mut close_pending = false;
 
     loop {
-        if is_quit_requested() {
-            save(&state.game, &path);
+        if is_quit_requested() && !close_pending {
             release_mouse();
-            return;
+            if save(&state.game, &path) {
+                return;
+            }
+            close_pending = true;
+            focused = false;
+            pending_jump = false;
+        }
+        if close_pending {
+            state.draw(&atlas, elapsed, false, false, false);
+            match close_save::dialog() {
+                close_save::Action::Retry if save(&state.game, &path) => return,
+                close_save::Action::Continue => close_pending = false,
+                close_save::Action::Discard => return,
+                close_save::Action::Wait | close_save::Action::Retry => {}
+            }
+            next_frame().await;
+            continue;
         }
 
         let delta = get_frame_time().clamp(0.0, 0.1);
