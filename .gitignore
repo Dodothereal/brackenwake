@@ -1,0 +1,5 @@
+/target/
+/.review/
+/saves/
+/captures/
+.DS_Store

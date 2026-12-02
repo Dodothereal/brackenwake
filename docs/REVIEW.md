@@ -1,0 +1,31 @@
+# Candidate review
+
+Freeze the exact commit, lockfile, release binary, capture route, screenshots and animation video. Record the platform, Rust version, candidate hashes and the exact build commands. A changed candidate needs a fresh verdict for the affected claims.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+./target/release/brackenwake --capture .review/survey --encoder ffmpeg
+```
+
+The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run the keyboard and mouse controls manually as a separate check on input.
+
+| Evidence | Reviewer checks |
+| --- | --- |
+| PNG and MP4 | Three visually distinct original realms, legible Field Kit, responsive harvesting and placement feedback, motion during travel, particles or ambient movement visible at normal speed. |
+| Native play and replay | Movement, jump, focus and mouse release, inventory transfer and crafting, cross-boundary construction, three-realm round trip and reloading the expedition from disk. |
+| Code and tests | Deterministic generation, signed chunk addressing, inventory totals, digital differential analyzer ray traversal, collision, edit invalidation, and save recovery. |
+| Performance | Report settings, hardware, sample size, frame-time percentiles and terrain readiness for an agreed route. Include any unverified case or platform. |
+
+Record **Pass**, **Revise**, or **Unverified** for build and code, gameplay and persistence, visual design, motion, and performance. Include a candidate hash, file and line evidence, screenshot observations and video timestamps. Scope the decision to the candidate’s milestone. The final project gate requires full product scope, a complete replay and independent sign-off.
+
+## Genre reference
+
+The reference is the stable desktop line, Java Edition 26.3. These official pages supply product screenshots for discussing broad expectations for exploration, block readability and variation between worlds. Brackenwake supplies its own sprites, materials, interface, terrain, and animations.
+
+- [Java Edition 26.3 release notes and screenshots](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-3)
+- [Official stable-release index](https://feedback.minecraft.net/hc/en-us/sections/360001186971-Release-Changelogs)
+- [Official Nether update reference](https://www.minecraft.net/en-us/article/nether-update-java)
+- [Official End Highlands visual reference](https://www.minecraft.net/en-us/article/around-block--end-highlands)

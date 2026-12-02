@@ -1,0 +1,598 @@
+mod art;
+mod inventory;
+mod player;
+mod render;
+mod review;
+mod session;
+mod ui;
+mod world;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use macroquad::Window;
+use macroquad::prelude::*;
+
+use crate::art::Atlas;
+use crate::inventory::BELT;
+use crate::player::{Hit, Movement, raycast};
+use crate::render::Renderer;
+use crate::session::{DEFAULT_SEED, Expedition};
+use crate::ui::Hud;
+use crate::world::{Block, Realm};
+
+const SIM_STEP: f32 = 1.0 / 120.0;
+const REACH: f32 = 6.0;
+const GAME_WIDTH: i32 = 1152;
+const GAME_HEIGHT: i32 = 720;
+const HELP: &str = "Brackenwake
+  --seed NUMBER          World seed for a new expedition
+  --save PATH            Read and write this expedition (default: saves/trail.json)
+  --capture DIRECTORY    Record the reproducible review route in a fresh expedition
+  --encoder FFMPEG       Encode the capture route to H.264 video using this executable
+  --help                 Print these arguments";
+
+struct Options {
+    seed: u64,
+    save: PathBuf,
+    capture: Option<PathBuf>,
+    encoder: Option<PathBuf>,
+}
+
+fn options() -> Result<Option<Options>, String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut options = Options {
+        seed: DEFAULT_SEED,
+        save: "saves/trail.json".into(),
+        capture: None,
+        encoder: None,
+    };
+    while let Some(flag) = args.next() {
+        let Some(flag) = flag.to_str() else {
+            return Err("invalid argument".into());
+        };
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--seed" => {
+                options.seed = value()?
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("seed must be an unsigned integer")?
+            }
+            "--save" => options.save = value()?.into(),
+            "--capture" => options.capture = Some(value()?.into()),
+            "--encoder" => options.encoder = Some(value()?.into()),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if options.capture.is_none() && options.encoder.is_some() {
+        return Err("--encoder requires --capture".into());
+    }
+    Ok(Some(options))
+}
+
+fn main() {
+    let options = match options() {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{HELP}");
+            return;
+        }
+        Err(error) => {
+            eprintln!("{error}\n\n{HELP}");
+            std::process::exit(2);
+        }
+    };
+
+    let save_guard = options
+        .capture
+        .is_none()
+        .then(|| Expedition::lock(&options.save));
+    let save_guard = match save_guard.transpose() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("Could not lock {}: {error}", options.save.display());
+            std::process::exit(1);
+        }
+    };
+    let game = if save_guard.is_some() {
+        match options.save.try_exists() {
+            Ok(false) => Expedition::new(options.seed),
+            Ok(true) => match Expedition::load(&options.save) {
+                Ok(game) => game,
+                Err(error) => {
+                    eprintln!("Could not open {}: {error}", options.save.display());
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("Could not read {}: {error}", options.save.display());
+                std::process::exit(1);
+            }
+        }
+    } else {
+        Expedition::new(options.seed)
+    };
+
+    let conf = Conf {
+        window_title: "Brackenwake".into(),
+        window_width: GAME_WIDTH,
+        window_height: GAME_HEIGHT,
+        high_dpi: false,
+        window_resizable: options.capture.is_none(),
+        platform: macroquad::miniquad::conf::Platform {
+            swap_interval: options.capture.as_ref().map(|_| 0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Window::from_config(
+        macroquad::conf::Conf {
+            miniquad_conf: conf,
+            draw_call_vertex_capacity: 12_000,
+            draw_call_index_capacity: 18_000,
+            ..Default::default()
+        },
+        async move {
+            let _lock = save_guard;
+            run(game, options).await;
+        },
+    );
+}
+
+async fn run(game: Expedition, settings: Options) {
+    let atlas = Atlas::new();
+    let mut state = Live::new(game);
+    if let Some(dir) = settings.capture {
+        if let Err(error) =
+            review::record(&mut state, &atlas, &dir, settings.encoder.as_deref()).await
+        {
+            eprintln!("Capture failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let path = settings.save;
+    prevent_quit();
+    show_mouse(true);
+    let mut elapsed = 0.0;
+    let mut accumulator = 0.0;
+    let mut autosave = 45.0;
+    let mut focused = false;
+    let mut kit = false;
+    let mut metrics = false;
+    let mut pending_jump = false;
+    let mut last_capture = false;
+
+    loop {
+        if is_quit_requested() {
+            save(&state.game, &path);
+            release_mouse();
+            return;
+        }
+
+        let delta = get_frame_time().clamp(0.0, 0.1);
+        elapsed += delta;
+        autosave -= delta;
+        if autosave <= 0.0 || (modifier() && is_key_pressed(KeyCode::S)) {
+            if save(&state.game, &path) {
+                state.notify("Expedition saved", elapsed);
+            } else {
+                state.notify("Save failed; see terminal", elapsed);
+            }
+            autosave = 45.0;
+        }
+
+        let click = is_mouse_button_pressed(MouseButton::Left);
+        let mut just_focused = false;
+        if is_key_pressed(KeyCode::Escape) {
+            release_mouse();
+            if kit {
+                kit = false;
+            }
+            focused = false;
+            pending_jump = false;
+        } else if is_key_pressed(KeyCode::E) {
+            kit = !kit;
+            focused = !kit;
+            if kit {
+                release_mouse();
+            } else {
+                grab_mouse();
+                just_focused = true;
+            }
+        } else if !kit && !focused && click {
+            focused = true;
+            just_focused = true;
+            grab_mouse();
+        }
+        if is_key_pressed(KeyCode::F3) {
+            metrics = !metrics;
+        }
+
+        if focused && !just_focused {
+            let pixels = mouse_delta_position() * -0.5 * vec2(screen_width(), screen_height());
+            state.game.player.look(pixels * 0.0025);
+            pending_jump |= is_key_pressed(KeyCode::Space);
+            if is_key_pressed(KeyCode::F) {
+                let flying = !state.game.player.flying;
+                state.game.player.flying = flying;
+                state.game.player.velocity = Vec3::ZERO;
+                state.notify(if flying { "Survey flight" } else { "On foot" }, elapsed);
+            }
+            select_belt(&mut state.game);
+        }
+
+        let input = if focused {
+            Movement {
+                forward: axis(KeyCode::W, KeyCode::S),
+                right: axis(KeyCode::D, KeyCode::A),
+                jump: is_key_down(KeyCode::Space),
+                descend: is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::C),
+                sprint: is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift),
+            }
+        } else {
+            Movement::default()
+        };
+        state.stream(&atlas, 1);
+        accumulator += delta;
+        while accumulator >= SIM_STEP {
+            state.tick(
+                Movement {
+                    jump: input.jump || pending_jump,
+                    ..input
+                },
+                SIM_STEP,
+            );
+            pending_jump = false;
+            accumulator -= SIM_STEP;
+        }
+
+        if focused && !just_focused {
+            if click {
+                state.interact(false, elapsed);
+            }
+            if is_mouse_button_pressed(MouseButton::Right) {
+                state.interact(true, elapsed);
+            }
+            if is_key_pressed(KeyCode::R) {
+                state.travel(elapsed, input.sprint);
+                state.stream(&atlas, 9);
+            }
+        }
+
+        state.draw(&atlas, elapsed, focused, metrics, kit);
+        if is_key_pressed(KeyCode::F2) {
+            let path = Path::new("captures");
+            match fs::create_dir_all(path) {
+                Ok(()) => {
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let file = path.join(format!("brackenwake-{}.png", seconds.as_millis()));
+                    get_screen_data().export_png(&file.to_string_lossy());
+                    last_capture = true;
+                }
+                Err(error) => eprintln!("Could not prepare screenshot directory: {error}"),
+            }
+        } else if last_capture {
+            state.notify("Field photograph stored", elapsed);
+            last_capture = false;
+        }
+
+        next_frame().await;
+    }
+}
+
+fn save(game: &Expedition, path: &Path) -> bool {
+    if let Err(error) = game.save(path) {
+        eprintln!("Save to {} failed: {error}", path.display());
+        return false;
+    }
+    true
+}
+
+fn modifier() -> bool {
+    [
+        KeyCode::LeftControl,
+        KeyCode::RightControl,
+        KeyCode::LeftSuper,
+        KeyCode::RightSuper,
+    ]
+    .into_iter()
+    .any(is_key_down)
+}
+
+fn grab_mouse() {
+    set_cursor_grab(true);
+    show_mouse(false);
+}
+
+fn release_mouse() {
+    set_cursor_grab(false);
+    show_mouse(true);
+}
+
+fn axis(positive: KeyCode, negative: KeyCode) -> f32 {
+    (i32::from(is_key_down(positive)) - i32::from(is_key_down(negative))) as f32
+}
+
+fn select_belt(game: &mut Expedition) {
+    let numbers = [
+        KeyCode::Key1,
+        KeyCode::Key2,
+        KeyCode::Key3,
+        KeyCode::Key4,
+        KeyCode::Key5,
+        KeyCode::Key6,
+        KeyCode::Key7,
+        KeyCode::Key8,
+    ];
+    if let Some(i) = numbers.into_iter().position(is_key_pressed) {
+        game.inventory.selected = i;
+    }
+    let direction = mouse_wheel().1.signum();
+    if mouse_wheel().1 != 0.0 {
+        game.inventory.selected =
+            (game.inventory.selected as i32 - direction as i32).rem_euclid(BELT as i32) as usize;
+    }
+}
+
+struct Chip {
+    center: Vec3,
+    velocity: Vec3,
+    age: f32,
+    color: Color,
+}
+
+struct Live {
+    pub game: Expedition,
+    renderer: Renderer,
+    notice: Option<(String, f32)>,
+    swing: f32,
+    travel_flash: f32,
+    stride: f32,
+    chips: Vec<Chip>,
+}
+
+impl Live {
+    fn new(game: Expedition) -> Self {
+        Self {
+            game,
+            renderer: Renderer::new(),
+            notice: None,
+            swing: 0.0,
+            travel_flash: 0.0,
+            stride: 0.0,
+            chips: Vec::new(),
+        }
+    }
+
+    fn notify(&mut self, message: impl Into<String>, time: f32) {
+        self.notice = Some((message.into(), time + 2.7));
+    }
+
+    fn stream(&mut self, atlas: &Atlas, budget: usize) {
+        self.renderer.stream(
+            &mut self.game.terrain,
+            atlas,
+            self.game.player.position,
+            budget,
+        );
+    }
+
+    fn tick(&mut self, input: Movement, dt: f32) {
+        let terrain = &self.game.terrain;
+        self.game.player.tick(dt, input, |p| terrain.sample(p));
+        self.game.player.position.y = self.game.player.position.y.min(world::MAX_Y as f32 + 96.0);
+        if self.game.player.position.y < world::MIN_Y as f32 - 21.0 {
+            self.game.recover();
+        }
+        let horizontal_speed = self.game.player.velocity.xz().length();
+        self.stride += dt * horizontal_speed * 2.7;
+        self.swing = (self.swing - dt * 3.8).max(0.0);
+        self.travel_flash = (self.travel_flash - dt * 1.1).max(0.0);
+        for chip in &mut self.chips {
+            chip.age += dt;
+            chip.velocity -= Vec3::Y * dt * 10.0;
+            chip.center += chip.velocity * dt;
+        }
+        self.chips.retain(|c| c.age < 0.5);
+    }
+
+    fn hit(&self) -> Option<Hit> {
+        let player = &self.game.player;
+        raycast(player.eye(), player.direction(), REACH, |p| {
+            self.game.terrain.sample(p)
+        })
+    }
+
+    fn interact(&mut self, build: bool, time: f32) -> Option<Block> {
+        let hit = self.hit()?;
+        self.swing = 1.0;
+        match if build {
+            self.game.build(hit)
+        } else {
+            self.game.mine(hit)
+        } {
+            Ok(block) => {
+                let pos = if build { hit.adjacent } else { hit.block };
+                self.renderer.invalidate(pos);
+                self.spray(Vec3::from_array(pos.map(|v| v as f32)) + 0.5, build);
+                self.notify(
+                    if build {
+                        format!("Placed {}", block.name())
+                    } else {
+                        format!("Collected {}", block.name())
+                    },
+                    time,
+                );
+                Some(block)
+            }
+            Err(message) => {
+                self.notify(message, time);
+                None
+            }
+        }
+    }
+
+    fn spray(&mut self, center: Vec3, build: bool) {
+        for i in 0..14 {
+            let angle = i as f32 * 2.39996;
+            let reach = 0.9 + (i % 5) as f32 * 0.27;
+            let hue = if build {
+                color_u8!(136, 199, 171, 255)
+            } else {
+                color_u8!(210, 170, 114, 255)
+            };
+            self.chips.push(Chip {
+                center: center + vec3(angle.cos(), 0.0, angle.sin()) * 0.36,
+                velocity: vec3(
+                    angle.cos() * reach,
+                    1.8 + (i % 4) as f32 * 0.4,
+                    angle.sin() * reach,
+                ),
+                age: 0.0,
+                color: hue,
+            });
+        }
+    }
+
+    fn travel(&mut self, time: f32, reverse: bool) -> bool {
+        if self
+            .hit()
+            .is_none_or(|hit| self.game.terrain.sample(hit.block) != Block::Gate)
+        {
+            self.notify("Aim at a Waypost to travel", time);
+            return false;
+        }
+        let current = Realm::ALL
+            .iter()
+            .position(|&realm| realm == self.game.terrain.realm)
+            .unwrap();
+        let stride = if reverse { Realm::ALL.len() - 1 } else { 1 };
+        self.arrive(Realm::ALL[(current + stride) % Realm::ALL.len()], time);
+        true
+    }
+
+    fn arrive(&mut self, realm: Realm, time: f32) {
+        self.game.travel(realm);
+        self.renderer.clear();
+        self.chips.clear();
+        self.travel_flash = 1.0;
+        self.notify(format!("Reached {}", realm.name()), time);
+    }
+
+    fn draw(&mut self, atlas: &Atlas, now: f32, focus: bool, metrics: bool, kit: bool) {
+        let bob =
+            if self.game.player.grounded && self.game.player.velocity.xz().length_squared() > 0.5 {
+                self.stride.sin() * 0.023
+            } else {
+                0.0
+            };
+        let realm = self.game.terrain.realm;
+        let hit = if focus { self.hit() } else { None };
+        self.renderer.draw(&self.game.player, realm, now, bob);
+        if let Some(hit) = hit {
+            Renderer::outline(hit.block, now);
+        }
+        for chip in &self.chips {
+            let size = (0.5 - chip.age) * 0.18;
+            draw_cube(chip.center, Vec3::splat(size), None, chip.color);
+        }
+        set_default_camera();
+        if self.travel_flash > 0.0 {
+            let fade = self.travel_flash.powi(3) * 0.73;
+            draw_rectangle(
+                0.0,
+                0.0,
+                screen_width(),
+                screen_height(),
+                Color::new(0.87, 0.76, 0.53, fade),
+            );
+        }
+        if focus && !kit {
+            self.hand(atlas, bob);
+        }
+        let player = &self.game.player;
+        ui::hud(
+            Hud {
+                realm,
+                yaw: player.yaw,
+                position: player.position,
+                target: hit.map(|hit| self.game.terrain.sample(hit.block)),
+                focus,
+                notice: self
+                    .notice
+                    .as_ref()
+                    .filter(|(_, deadline)| now <= *deadline)
+                    .map(|(message, _)| message.as_str()),
+                flying: player.flying,
+                fps: metrics.then(get_fps),
+            },
+            &self.game.inventory,
+            atlas,
+        );
+
+        if metrics && !kit {
+            let text = format!(
+                "{} regions / {} resident",
+                self.renderer.chunk_count(),
+                self.game.terrain.chunks.len()
+            );
+            let text = if let Some(hit) = hit {
+                format!("{text} / target {:.1} m", hit.distance)
+            } else {
+                text
+            };
+            let w = measure_text(&text, None, 15, 1.0).width;
+            draw_text(
+                &text,
+                screen_width() - w - 24.0,
+                78.0,
+                15.0,
+                color_u8!(247, 235, 206, 255),
+            );
+        }
+        if kit && let Some(message) = ui::field_kit(&mut self.game.inventory, atlas) {
+            self.notify(message, now);
+        }
+    }
+
+    fn hand(&self, atlas: &Atlas, bob: f32) {
+        let Some(stack) = self.game.inventory.selected() else {
+            return;
+        };
+        let unit = (screen_height() / 720.0).min(1.3);
+        let swing = (self.swing * std::f32::consts::PI).sin();
+        let shoulder = vec2(screen_width() * 0.86, screen_height() + 10.0 * unit);
+        let grip = shoulder + vec2(-26.0 - 92.0 * swing, -47.0 - 89.0 * swing + bob * 75.0) * unit;
+        let end = shoulder + vec2(41.0, 4.0) * unit;
+        let wrist = grip + vec2(2.0, 19.0) * unit;
+        draw_triangle(
+            wrist + vec2(-19.0, 0.0) * unit,
+            end + vec2(-29.0, 0.0) * unit,
+            end + vec2(33.0, 0.0) * unit,
+            color_u8!(62, 70, 50, 255),
+        );
+        draw_triangle(
+            wrist + vec2(-19.0, 0.0) * unit,
+            end + vec2(33.0, 0.0) * unit,
+            wrist + vec2(23.0, 4.0) * unit,
+            color_u8!(98, 102, 69, 255),
+        );
+        draw_line(
+            wrist.x - 19.0 * unit,
+            wrist.y,
+            wrist.x + 23.0 * unit,
+            wrist.y + 4.0 * unit,
+            4.0 * unit,
+            color_u8!(193, 148, 87, 255),
+        );
+        atlas.icon(stack.block, grip, 74.0 * unit);
+    }
+}

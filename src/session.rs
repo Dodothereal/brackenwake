@@ -1,0 +1,393 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::Path;
+
+use macroquad::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::inventory::Inventory;
+use crate::player::{Hit, Player, raycast};
+use crate::world::{self, Block, Chunk, Pos, Realm, Region};
+
+pub const DEFAULT_SEED: u64 = 67_309;
+const SCHEMA: u32 = 1;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Edit {
+    realm: Realm,
+    pos: Pos,
+    block: Block,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Save {
+    schema: u32,
+    generator: u32,
+    seed: u64,
+    realm: Realm,
+    location: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    flying: bool,
+    inventory: Inventory,
+    edits: Vec<Edit>,
+}
+
+pub struct Terrain {
+    pub seed: u64,
+    pub realm: Realm,
+    pub chunks: HashMap<Region, Chunk>,
+    edits: HashMap<(Realm, Region), HashMap<Pos, Block>>,
+}
+
+impl Terrain {
+    pub fn new(seed: u64, realm: Realm) -> Self {
+        Self {
+            seed,
+            realm,
+            chunks: HashMap::new(),
+            edits: HashMap::new(),
+        }
+    }
+
+    pub fn prepare(&mut self, region: Region) {
+        self.chunks
+            .entry(region)
+            .or_insert_with(|| world::generate(self.seed, self.realm, region));
+    }
+
+    fn set(&mut self, pos: Pos, value: Block) {
+        let region = world::region_at(pos);
+        self.prepare(region);
+        let chunk = &self.chunks[&region];
+        let base = chunk.get(
+            pos[0].rem_euclid(world::SIDE),
+            pos[1],
+            pos[2].rem_euclid(world::SIDE),
+        );
+        let records = self.edits.entry((self.realm, region)).or_default();
+        if value == base {
+            records.remove(&pos);
+        } else {
+            records.insert(pos, value);
+        }
+    }
+
+    pub fn sample(&self, pos: Pos) -> Block {
+        let region = world::region_at(pos);
+        if let Some(value) = self
+            .edits
+            .get(&(self.realm, region))
+            .and_then(|e| e.get(&pos))
+        {
+            return *value;
+        }
+        self.chunks.get(&region).map_or(Block::Air, |chunk| {
+            chunk.get(
+                pos[0].rem_euclid(world::SIDE),
+                pos[1],
+                pos[2].rem_euclid(world::SIDE),
+            )
+        })
+    }
+
+    pub fn enter(&mut self, realm: Realm) {
+        self.realm = realm;
+        self.chunks.clear();
+    }
+
+    fn edits(&self) -> Vec<Edit> {
+        let mut ordered = BTreeMap::new();
+        for (&(realm, _), region) in &self.edits {
+            let realm_order = Realm::ALL.iter().position(|&r| r == realm).unwrap();
+            for (&pos, &block) in region {
+                ordered.insert((realm_order, pos), Edit { realm, pos, block });
+            }
+        }
+        ordered.into_values().collect()
+    }
+}
+
+pub struct Expedition {
+    pub terrain: Terrain,
+    pub player: Player,
+    pub inventory: Inventory,
+}
+
+impl Expedition {
+    pub fn new(seed: u64) -> Self {
+        let mut terrain = Terrain::new(seed, Realm::Lowlands);
+        let player = Self::arrival(&mut terrain, false);
+        Self {
+            terrain,
+            player,
+            inventory: Inventory::starter(),
+        }
+    }
+
+    fn arrival(terrain: &mut Terrain, waypost: bool) -> Player {
+        let origin = world::spawn(terrain.seed, terrain.realm);
+        let spawn = landing(terrain, origin).unwrap_or_else(|| {
+            // Reserve enough room to recover even after excavating the entire arrival site.
+            terrain.set([origin[0], origin[1] - 1, origin[2]], Block::Stone);
+            terrain.set(origin, Block::Air);
+            terrain.set([origin[0], origin[1] + 1, origin[2]], Block::Air);
+            origin
+        });
+        let height = spawn[1];
+        let mut player = Player::new(vec3(
+            spawn[0] as f32 + 0.5,
+            height as f32,
+            spawn[2] as f32 + 0.5,
+        ));
+        player.pitch = match terrain.realm {
+            Realm::Lowlands => -0.20,
+            Realm::Cinderdeep => -0.06,
+            Realm::Skyreach => -0.13,
+        };
+        if waypost {
+            ensure_waypost(terrain, spawn, &player);
+        }
+        player
+    }
+
+    pub fn travel(&mut self, realm: Realm) {
+        self.terrain.enter(realm);
+        self.player = Self::arrival(&mut self.terrain, true);
+    }
+
+    pub fn recover(&mut self) {
+        self.player = Self::arrival(&mut self.terrain, false);
+    }
+
+    pub fn mine(&mut self, hit: Hit) -> Result<Block, &'static str> {
+        let block = self.terrain.sample(hit.block);
+        if hit.block[1] <= world::MIN_Y || !block.selectable() {
+            return Err("This layer cannot be collected");
+        }
+        if self.inventory.insert(block, 1) != 0 {
+            return Err("Field kit is full");
+        }
+        self.terrain.set(hit.block, Block::Air);
+        Ok(block)
+    }
+
+    pub fn build(&mut self, hit: Hit) -> Result<Block, &'static str> {
+        let pos = hit.adjacent;
+        if !(world::MIN_Y + 1..world::MAX_Y).contains(&pos[1])
+            || self.terrain.sample(pos).selectable()
+            || self.player.intersects_voxel(pos)
+        {
+            return Err("No room to build");
+        }
+        let block = self
+            .inventory
+            .consume_selected()
+            .ok_or("Belt pocket is empty")?;
+        self.terrain.set(pos, block);
+        Ok(block)
+    }
+
+    pub fn lock(path: &Path) -> Result<File, Box<dyn std::error::Error>> {
+        let file_name = path.file_name().ok_or("save path must have a filename")?;
+        let mut lock_name = file_name.to_os_string();
+        lock_name.push(".lock");
+        let parent = save_parent(path);
+        fs::create_dir_all(parent)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(parent.join(lock_name))?;
+        lock.try_lock()?;
+        Ok(lock)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let save: Save = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        if save.schema != SCHEMA || save.generator != world::GENERATOR_VERSION {
+            return Err(
+                "this expedition was written with an unsupported save or terrain version".into(),
+            );
+        }
+        if !save.inventory.is_valid()
+            || save
+                .location
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 8_000_000.0)
+            || !save.yaw.is_finite()
+            || !save.pitch.is_finite()
+            || save.pitch.abs() > 1.57
+            || save.edits.iter().any(|e| {
+                !(world::MIN_Y + 1..world::MAX_Y).contains(&e.pos[1])
+                    || [e.pos[0], e.pos[2]]
+                        .iter()
+                        .any(|v| v.unsigned_abs() > 8_000_002)
+            })
+        {
+            return Err("the expedition contains invalid player, kit, or terrain data".into());
+        }
+        let mut terrain = Terrain::new(save.seed, save.realm);
+        for edit in save.edits {
+            let key = (edit.realm, world::region_at(edit.pos));
+            if terrain
+                .edits
+                .entry(key)
+                .or_default()
+                .insert(edit.pos, edit.block)
+                .is_some()
+            {
+                return Err("the expedition contains duplicate terrain edits".into());
+            }
+        }
+        let mut player = Player::new(Vec3::from_array(save.location));
+        player.yaw = save.yaw;
+        player.pitch = save.pitch;
+        player.flying = save.flying;
+        Ok(Self {
+            terrain,
+            player,
+            inventory: save.inventory,
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let parent = save_parent(path);
+        fs::create_dir_all(parent)?;
+        let mut candidate = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(candidate.as_file_mut());
+            serde_json::to_writer(
+                &mut writer,
+                &Save {
+                    schema: SCHEMA,
+                    generator: world::GENERATOR_VERSION,
+                    seed: self.terrain.seed,
+                    realm: self.terrain.realm,
+                    location: self.player.position.to_array(),
+                    yaw: self.player.yaw,
+                    pitch: self.player.pitch,
+                    flying: self.player.flying,
+                    inventory: self.inventory.clone(),
+                    edits: self.terrain.edits(),
+                },
+            )?;
+            writer.flush()?;
+        }
+        candidate.as_file().sync_all()?;
+        candidate.persist(path)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn ensure_waypost(terrain: &mut Terrain, spawn: Pos, player: &Player) {
+    let offsets = [
+        (2, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+        (2, 2),
+        (-2, 2),
+        (2, -2),
+        (-2, -2),
+    ];
+    let mut free = None;
+    for (dx, dz) in offsets {
+        for dy in [0, -1, 1, -2, 2] {
+            let pos = [spawn[0] + dx, spawn[1] + dy, spawn[2] + dz];
+            if !(world::MIN_Y + 1..world::MAX_Y).contains(&pos[1]) {
+                continue;
+            }
+            terrain.prepare(world::region_at(pos));
+            let block = terrain.sample(pos);
+            if block != Block::Gate
+                && (block != Block::Air || !terrain.sample([pos[0], pos[1] - 1, pos[2]]).solid())
+            {
+                continue;
+            }
+            let direction = Vec3::from_array(pos.map(|n| n as f32 + 0.5)) - player.eye();
+            let visible = raycast(player.eye(), direction, 6.0, |p| {
+                if p == pos {
+                    Block::Gate
+                } else {
+                    terrain.sample(p)
+                }
+            })
+            .is_some_and(|hit| hit.block == pos);
+            if !visible {
+                continue;
+            }
+            if block == Block::Gate {
+                return;
+            }
+            free.get_or_insert(pos);
+        }
+    }
+    if let Some(pos) = free {
+        terrain.set(pos, Block::Gate);
+    }
+}
+
+fn save_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn landing(terrain: &mut Terrain, origin: Pos) -> Option<Pos> {
+    for radius in 0_i32..=4 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs().max(dz.abs()) != radius {
+                    continue;
+                }
+                let [x, z] = [origin[0] + dx, origin[2] + dz];
+                terrain.prepare(world::region_at([x, 0, z]));
+                for delta in 0_i32..=10 {
+                    for dy in [delta, -delta] {
+                        let y = origin[1] + dy;
+                        if (world::MIN_Y + 1..world::MAX_Y - 1).contains(&y)
+                            && terrain.sample([x, y - 1, z]).solid()
+                            && terrain.sample([x, y, z]) == Block::Air
+                            && terrain.sample([x, y + 1, z]) == Block::Air
+                        {
+                            return Some([x, y, z]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overwrites_save_atomically_and_preserves_realm_edits_and_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested").join("trail.json");
+        let p = [-16, 20, -1];
+        let mut game = Expedition::new(DEFAULT_SEED);
+        game.terrain.set(p, Block::Lamp);
+        game.save(&file).unwrap();
+        game.travel(Realm::Cinderdeep);
+        game.terrain.set(p, Block::Boards);
+        game.inventory.click(0, true);
+        game.player.yaw = -0.75;
+        game.save(&file).unwrap();
+        let mut loaded = Expedition::load(&file).unwrap();
+        assert_eq!(loaded.terrain.realm, Realm::Cinderdeep);
+        assert_eq!(loaded.terrain.sample(p), Block::Boards);
+        assert_eq!(loaded.inventory.cursor, game.inventory.cursor);
+        assert_eq!(loaded.player.yaw, -0.75);
+        loaded.travel(Realm::Lowlands);
+        assert_eq!(loaded.terrain.sample(p), Block::Lamp);
+    }
+}
