@@ -187,6 +187,11 @@ impl Renderer {
                 terrain.prepare([center[0] + x, center[1] + z]);
             }
         }
+        // Neighboring face sets transition in the same frame at chunk seams.
+        for p in std::mem::take(&mut self.dirty) {
+            self.rebuild(terrain, atlas, p);
+        }
+
         let mut queued = 0;
         'rings: for radius in 0..=VIEW {
             for dx in -radius..=radius {
@@ -198,20 +203,23 @@ impl Renderer {
                         continue;
                     }
                     let p = [center[0] + dx, center[1] + dz];
-                    if self.meshes.contains_key(&p) && !self.dirty.contains(&p) {
+                    if self.meshes.contains_key(&p) {
                         continue;
                     }
-                    for hx in -1..=1 {
-                        for hz in -1..=1 {
-                            terrain.prepare([p[0] + hx, p[1] + hz]);
-                        }
-                    }
-                    self.meshes.insert(p, build_meshes(terrain, atlas, p));
-                    self.dirty.remove(&p);
+                    self.rebuild(terrain, atlas, p);
                     queued += 1;
                 }
             }
         }
+    }
+
+    fn rebuild(&mut self, terrain: &mut Terrain, atlas: &Atlas, p: Region) {
+        for hx in -1..=1 {
+            for hz in -1..=1 {
+                terrain.prepare([p[0] + hx, p[1] + hz]);
+            }
+        }
+        self.meshes.insert(p, build_meshes(terrain, atlas, p));
     }
 
     pub fn chunk_count(&self) -> usize {
