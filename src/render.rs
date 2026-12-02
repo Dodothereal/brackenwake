@@ -436,7 +436,7 @@ impl Renderer {
         self.meshes.len()
     }
 
-    pub fn draw(&self, player: &Player, realm: Realm, time: f32, bob: f32) {
+    pub fn draw(&self, player: &Player, realm: Realm, time: f32, bob: f32) -> Frustum {
         let a = atmosphere(realm);
         let direction = player.direction();
         let eye = player.eye() + Vec3::Y * bob;
@@ -477,6 +477,7 @@ impl Renderer {
         gl.begin_default_pass(PassAction::Nothing);
         gl.apply_pipeline(&self.chunk_pipeline);
         let projection = camera.matrix();
+        let frustum = Frustum::new(projection);
         gl.apply_uniforms(UniformsSource::table(&TerrainUniforms {
             projection: projection.to_cols_array(),
             eye: eye.to_array(),
@@ -484,13 +485,14 @@ impl Renderer {
             time,
         }));
         for (&p, meshes) in &self.meshes {
-            if region_distance(p, self.center) <= VIEW && region_in_view(p, projection) {
+            if region_distance(p, self.center) <= VIEW && frustum.region(p) {
                 for mesh in meshes {
                     mesh.draw(gl);
                 }
             }
         }
         gl.end_render_pass();
+        frustum
     }
 
     pub fn outline(pos: Pos, time: f32) {
@@ -542,27 +544,42 @@ fn arrival_regions(position: Vec3, direction: Vec3) -> [Region; 4] {
     ]
 }
 
-fn region_in_view(region: Region, projection: Mat4) -> bool {
-    let edge = world::SIDE as f32;
-    let [x, z] = region.map(|v| v as f32 * edge);
-    let mut outside = 0b11_1111;
-    for x in [x, x + edge] {
-        for y in [world::MIN_Y as f32, world::MAX_Y as f32] {
-            for z in [z, z + edge] {
-                let p = projection * vec4(x, y, z, 1.0);
-                let mut code = 0;
-                for (i, coord) in p.to_array()[..3].iter().enumerate() {
-                    code |= u8::from(*coord < -p.w) << (2 * i);
-                    code |= u8::from(*coord > p.w) << (2 * i + 1);
-                }
-                outside &= code;
-                if outside == 0 {
-                    return true;
-                }
-            }
-        }
+pub struct Frustum {
+    planes: [(Vec4, Vec3); 6],
+}
+
+impl Frustum {
+    fn new(projection: Mat4) -> Self {
+        let [x, y, z, w] = projection
+            .transpose()
+            .to_cols_array_2d()
+            .map(Vec4::from_array);
+        let planes = [w + x, w - x, w + y, w - y, w + z, w - z].map(|p| (p, p.truncate().abs()));
+        Self { planes }
     }
-    false
+
+    fn bounds(&self, center: Vec3, extents: Vec3) -> bool {
+        let center = center.extend(1.0);
+        self.planes
+            .iter()
+            .all(|(plane, normal)| plane.dot(center) + normal.dot(extents) >= 0.0)
+    }
+
+    fn region(&self, [x, z]: Region) -> bool {
+        let edge = world::SIDE as f32;
+        let height = (world::MAX_Y - world::MIN_Y) as f32;
+        let center = vec3(
+            (x as f32 + 0.5) * edge,
+            world::MIN_Y as f32 + height * 0.5,
+            (z as f32 + 0.5) * edge,
+        );
+        self.bounds(center, vec3(edge, height, edge) * 0.5)
+    }
+
+    pub fn fixture(&self, pos: Pos) -> bool {
+        let center = Vec3::from_array(pos.map(|n| n as f32)) + vec3(0.5, 0.75, 0.5);
+        self.bounds(center, vec3(0.55, 0.75, 0.55))
+    }
 }
 
 struct Neighborhood {
@@ -838,10 +855,15 @@ mod tests {
         let eye = vec3(8.0, 20.0, 8.0);
         let projection = Mat4::perspective_rh_gl(1.2, 1.6, 0.05, 140.0)
             * Mat4::look_at_rh(eye, eye + Vec3::Z, Vec3::Y);
-        assert!(region_in_view([0, 0], projection));
-        assert!(region_in_view([0, 2], projection));
-        assert!(!region_in_view([0, -2], projection));
-        assert!(!region_in_view([6, 0], projection));
+        let frustum = Frustum::new(projection);
+        assert!(frustum.region([0, 0]));
+        assert!(frustum.region([0, 2]));
+        assert!(!frustum.region([0, -2]));
+        assert!(!frustum.region([6, 0]));
+        assert!(frustum.fixture([8, 19, 12]));
+        assert!(!frustum.fixture([8, 19, 6]));
+        assert!(!frustum.fixture([18, 19, 12]));
+        assert!(!frustum.fixture([8, 32, 12]));
     }
 
     #[test]

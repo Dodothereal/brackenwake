@@ -35,6 +35,7 @@ use crate::world::{Block, Pos, Realm};
 
 const SIM_STEP: f32 = 1.0 / 120.0;
 const REACH: f32 = 6.0;
+const WORKSHOP_DETAIL_LIMIT: usize = 72;
 const GAME_WIDTH: i32 = 1152;
 const GAME_HEIGHT: i32 = 720;
 const HELP: &str = "Brackenwake
@@ -286,7 +287,7 @@ async fn run(game: Expedition, settings: Options) {
                 pending_jump = false;
                 release_mouse();
             } else {
-                state.notify("Aim at a cache or trestle to inspect", elapsed);
+                state.notify("Aim at a cache, trestle, or machine", elapsed);
             }
         } else if panel.is_none() && !focused && click {
             focused = true;
@@ -738,18 +739,27 @@ impl Live {
             };
         let realm = self.game.terrain.realm;
         let hit = if focus { self.hit() } else { None };
-        self.renderer.draw(&self.game.player, realm, now, bob);
+        let frustum = self.renderer.draw(&self.game.player, realm, now, bob);
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
         self.fauna.draw(now);
         let phase = self.game.workshop_phase();
         let coords = self.game.player.position.floor().as_ivec3().to_array();
-        for (&pos, machine) in self
+        let mut fixtures: Vec<_> = self
             .game
             .nearby_machines(coords, 27)
-            .filter(|(pos, _)| self.renderer.has_current_mesh(**pos))
-            .take(72)
-        {
+            .filter(|(pos, _)| frustum.fixture(**pos) && self.renderer.has_current_mesh(**pos))
+            .collect();
+        if fixtures.len() > WORKSHOP_DETAIL_LIMIT {
+            let eye = self.game.player.eye();
+            fixtures.select_nth_unstable_by_key(WORKSHOP_DETAIL_LIMIT, |(pos, _)| {
+                let center = Vec3::from_array(pos.map(|n| n as f32 + 0.5));
+                let distance = center.distance_squared(eye).to_bits();
+                (hit.is_none_or(|hit| hit.block != **pos), distance, **pos)
+            });
+            fixtures.truncate(WORKSHOP_DETAIL_LIMIT);
+        }
+        for (&pos, machine) in fixtures {
             workshop_art::draw(pos, machine, now, phase, atlas);
         }
         if let Some(hit) = hit {
