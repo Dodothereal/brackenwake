@@ -19,6 +19,14 @@ const TEAL: Color = Color::new(0.46, 0.84, 0.77, 1.0);
 const RULE: Color = Color::new(0.24, 0.34, 0.29, 1.0);
 const EQUIPPED: Color = Color::new(0.21, 0.18, 0.12, 1.0);
 
+#[derive(Clone, Copy)]
+pub struct SurveyBearing {
+    pub name: &'static str,
+    pub heading: f32,
+    pub distance: u32,
+    pub surveyed: bool,
+}
+
 pub struct Hud<'a> {
     pub realm: Realm,
     pub yaw: f32,
@@ -31,6 +39,7 @@ pub struct Hud<'a> {
     pub health: f32,
     pub breath: f32,
     pub equipment: Option<(ToolKind, u16)>,
+    pub survey: Option<SurveyBearing>,
 }
 
 // Draw and hit-test in the same logical coordinates at every window size.
@@ -180,10 +189,11 @@ fn realm_ink(realm: Realm) -> (Color, &'static str) {
     }
 }
 
-fn draw_navigation(c: Canvas, realm: Realm, yaw: f32) {
+fn draw_navigation(c: Canvas, realm: Realm, yaw: f32, survey: Option<SurveyBearing>) {
     const DIRECTIONS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
     let (ink, mark) = realm_ink(realm);
-    c.plate(Rect::new(0.0, 0.0, 324.0, 126.0));
+    let height = if survey.is_some() { 154.0 } else { 126.0 };
+    c.plate(Rect::new(0.0, 0.0, 324.0, height));
     c.line(38.0, 16.0, 56.0, 34.0, BRASS);
     c.line(56.0, 34.0, 38.0, 52.0, BRASS);
     c.line(38.0, 52.0, 20.0, 34.0, BRASS);
@@ -221,6 +231,26 @@ fn draw_navigation(c: Canvas, realm: Realm, yaw: f32) {
     }
     c.diamond(162.0, 74.0, 4.0, TEAL);
     c.line(162.0, 76.0, 162.0, 96.0, TEAL);
+
+    if let Some(survey) = survey {
+        let local = (survey.heading - bearing + 180.0).rem_euclid(360.0) - 180.0;
+        let x = 162.0 + local.clamp(-46.0, 46.0) * 3.0;
+        if local.abs() > 46.0 {
+            let tail = x - 6.0 * local.signum();
+            c.line(tail, 79.0, x, 84.0, AMBER);
+            c.line(x, 84.0, tail, 89.0, AMBER);
+        } else {
+            c.diamond(x, 84.0, 4.0, AMBER);
+        }
+        c.line(12.0, 121.0, 312.0, 121.0, RULE);
+        c.diamond(24.0, 136.0, 3.5, AMBER);
+        c.fit(survey.name, 36.0, 141.0, 16, 164.0, PARCHMENT);
+        let distance = format!("{} m", survey.distance);
+        if survey.surveyed {
+            c.right("SURVEYED", 258.0, 141.0, 13, TEAL);
+        }
+        c.right(&distance, 307.0, 141.0, 15, AMBER);
+    }
 }
 
 pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
@@ -234,7 +264,7 @@ pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
         scale,
     };
     let screen = viewport / scale;
-    draw_navigation(c.sub(26.0, 24.0), a.realm, a.yaw);
+    draw_navigation(c.sub(26.0, 24.0), a.realm, a.yaw, a.survey);
 
     let position = format!(
         "X {:+.0}   Y {:+.0}   Z {:+.0}",

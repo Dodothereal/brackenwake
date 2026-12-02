@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -14,6 +16,10 @@ use crate::environment::{Light, Weather, WeatherKind};
 use crate::player::Player;
 use crate::session::{MeshArea, Terrain};
 use crate::world::{self, Block, Pos, Realm, Region};
+
+mod lighting;
+
+use lighting::{LIGHT_REACH, LightField, emission};
 
 pub const VIEW: i32 = 4;
 const REBUILD_MARGIN: i32 = VIEW + 2;
@@ -105,8 +111,10 @@ fn atmosphere(realm: Realm) -> Atmosphere {
 #[repr(C)]
 struct TerrainVertex {
     position: [f32; 3],
-    uv: [f32; 2],
-    color: [u8; 4],
+    // The atlas tolerates fixed-point UVs. Keep material and lighting in
+    // the same 24-byte vertex used by the original terrain mesh.
+    texcoord: [u16; 4],
+    lighting: [u8; 4],
 }
 
 #[derive(Default)]
@@ -168,14 +176,19 @@ struct TerrainUniforms {
 
 struct MeshJob {
     id: u64,
-    region: Region,
-    area: MeshArea,
+    areas: Vec<(Region, MeshArea)>,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 struct MeshResult {
     id: u64,
-    region: Region,
-    meshes: Vec<Mesh>,
+    chunks: Vec<(Region, Vec<Mesh>)>,
+}
+
+struct EditBatch {
+    id: u64,
+    regions: Vec<Region>,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct MeshWorker {
@@ -191,9 +204,19 @@ impl MeshWorker {
         let handle = thread::Builder::new()
             .name("terrain-mesh".into())
             .spawn(move || {
-                while let Ok(MeshJob { id, region, area }) = jobs.recv() {
-                    let meshes = build_meshes(&area, region);
-                    if results.send(MeshResult { id, region, meshes }).is_err() {
+                let mut field = LightField::new();
+                while let Ok(MeshJob {
+                    id,
+                    areas,
+                    cancelled,
+                }) = jobs.recv()
+                {
+                    let chunks = build_batch(&areas, &mut field, || {
+                        cancelled
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    });
+                    if results.send(MeshResult { id, chunks }).is_err() {
                         break;
                     }
                 }
@@ -225,7 +248,10 @@ impl Drop for MeshWorker {
 pub struct Renderer {
     meshes: HashMap<Region, Vec<ResidentMesh>>,
     dirty: HashSet<Region>,
+    edited: HashSet<Region>,
+    edit_batch: Option<EditBatch>,
     worker: MeshWorker,
+    sync_field: Option<LightField>,
     pending: HashMap<Region, u64>,
     next_id: u64,
     chunk_shader: ShaderId,
@@ -265,8 +291,8 @@ impl Renderer {
             }],
             &[
                 VertexAttribute::new("position", VertexFormat::Float3),
-                VertexAttribute::new("texcoord", VertexFormat::Float2),
-                VertexAttribute::new("color0", VertexFormat::Byte4),
+                VertexAttribute::new("texcoord", VertexFormat::Short4),
+                VertexAttribute::new("baked", VertexFormat::Byte4),
             ],
             chunk_shader,
             PipelineParams {
@@ -299,7 +325,10 @@ impl Renderer {
         Self {
             meshes: HashMap::new(),
             dirty: HashSet::new(),
+            edited: HashSet::new(),
+            edit_batch: None,
             worker: MeshWorker::new(),
+            sync_field: None,
             pending: HashMap::new(),
             next_id: 0,
             chunk_shader,
@@ -312,18 +341,27 @@ impl Renderer {
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.dirty.clear();
+        self.edited.clear();
+        self.cancel_edits();
         self.pending.clear();
     }
 
     pub fn invalidate(&mut self, pos: Pos) {
-        // Keep the previous surface until the edited chunk and its dependent borders rebuild.
-        for dx in [-1, 0, 1] {
-            for dz in [-1, 0, 1] {
-                let region = world::region_at([pos[0] + dx, pos[1], pos[2] + dz]);
-                self.pending.remove(&region);
-                if self.meshes.contains_key(&region) {
-                    self.dirty.insert(region);
-                }
+        let edited = world::region_at(pos);
+        if self.meshes.contains_key(&edited) {
+            self.edited.insert(edited);
+        }
+        // A roof edit can change the whole column. Both light fields still
+        // have a bounded horizontal reach, including the face-corner halo.
+        for region in affected_regions(pos) {
+            self.pending.remove(&region);
+            if self.meshes.contains_key(&region) {
+                self.dirty.insert(region);
+            }
+            if let Some(batch) = &self.edit_batch
+                && batch.regions.contains(&region)
+            {
+                batch.cancelled.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -334,8 +372,7 @@ impl Renderer {
         let texture = atlas.texture.raw_miniquad_id();
         for region in first {
             if !self.meshes.contains_key(&region) {
-                let meshes = build_meshes(&terrain.mesh_area(region), region);
-                self.install(region, meshes, texture);
+                self.rebuild(terrain, region, texture);
             }
         }
     }
@@ -354,6 +391,7 @@ impl Renderer {
             self.meshes
                 .retain(|p, _| region_distance(*p, center) <= VIEW + 1);
             self.dirty.retain(|p| self.meshes.contains_key(p));
+            self.edited.retain(|p| self.meshes.contains_key(p));
             self.pending
                 .retain(|p, _| region_distance(*p, center) <= VIEW);
             terrain
@@ -367,19 +405,19 @@ impl Renderer {
             }
         }
         let texture = atlas.texture.raw_miniquad_id();
-        // A seam edit changes both face sets. Swap every affected mesh before drawing.
-        for region in std::mem::take(&mut self.dirty) {
-            let meshes = build_meshes(&terrain.mesh_area(region), region);
-            self.install(region, meshes, texture);
-        }
-        for _ in 0..budget.min(2) {
-            let Ok(result) = self.worker.outbox.try_recv() else {
-                break;
-            };
-            if self.pending.get(&result.region) == Some(&result.id) {
-                self.pending.remove(&result.region);
-                self.install(result.region, result.meshes, texture);
+        if synchronous {
+            self.cancel_edits();
+            self.edited.clear();
+            for region in std::mem::take(&mut self.dirty) {
+                self.rebuild(terrain, region, texture);
             }
+        }
+        self.collect_meshes(texture, budget.clamp(1, 2));
+        if !synchronous && !self.dirty.is_empty() {
+            // Reserve worker capacity for edits and keep the old meshes on
+            // screen until the full batch is ready to replace them together.
+            self.schedule_edits(terrain);
+            return;
         }
 
         let mut queued = 0;
@@ -400,18 +438,16 @@ impl Renderer {
                     }
                     if synchronous {
                         self.pending.remove(&region);
-                        let meshes = build_meshes(&terrain.mesh_area(region), region);
-                        self.install(region, meshes, texture);
+                        self.rebuild(terrain, region, texture);
                     } else {
                         if self.pending.len() >= 4 {
                             break 'rings;
                         }
-                        let id = self.next_id;
-                        self.next_id = self.next_id.wrapping_add(1);
+                        let id = self.job_id();
                         let job = MeshJob {
                             id,
-                            region,
-                            area: terrain.mesh_area(region),
+                            areas: vec![(region, terrain.mesh_area(region))],
+                            cancelled: None,
                         };
                         if !self.worker.enqueue(job) {
                             break 'rings;
@@ -419,6 +455,79 @@ impl Renderer {
                         self.pending.insert(region, id);
                     }
                     queued += 1;
+                }
+            }
+        }
+    }
+
+    fn rebuild(&mut self, terrain: &mut Terrain, region: Region, texture: mq::TextureId) {
+        let field = self.sync_field.get_or_insert_with(LightField::new);
+        let meshes = build_meshes(&terrain.mesh_area(region), region, field);
+        self.install(region, meshes, texture);
+    }
+
+    fn job_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn cancel_edits(&mut self) {
+        if let Some(batch) = self.edit_batch.take() {
+            batch.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn schedule_edits(&mut self, terrain: &mut Terrain) {
+        if self.edit_batch.is_some() {
+            return;
+        }
+        let mut regions: Vec<_> = self.dirty.iter().copied().collect();
+        regions.sort_unstable();
+        let id = self.job_id();
+        let areas = regions
+            .iter()
+            .map(|&region| (region, terrain.mesh_area(region)))
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if self.worker.enqueue(MeshJob {
+            id,
+            areas,
+            cancelled: Some(Arc::clone(&cancelled)),
+        }) {
+            self.edit_batch = Some(EditBatch {
+                id,
+                regions,
+                cancelled,
+            });
+        }
+    }
+
+    fn collect_meshes(&mut self, texture: mq::TextureId, budget: usize) {
+        for _ in 0..budget {
+            let Ok(result) = self.worker.outbox.try_recv() else {
+                break;
+            };
+            if self
+                .edit_batch
+                .as_ref()
+                .is_some_and(|batch| batch.id == result.id)
+            {
+                let batch = self.edit_batch.take().unwrap();
+                if !batch.cancelled.load(Ordering::Relaxed) {
+                    for (region, meshes) in result.chunks {
+                        if self.dirty.remove(&region) {
+                            self.edited.remove(&region);
+                            self.install(region, meshes, texture);
+                        }
+                    }
+                }
+            } else {
+                for (region, meshes) in result.chunks {
+                    if self.pending.get(&region) == Some(&result.id) {
+                        self.pending.remove(&region);
+                        self.install(region, meshes, texture);
+                    }
                 }
             }
         }
@@ -436,7 +545,7 @@ impl Renderer {
 
     pub fn has_current_mesh(&self, pos: Pos) -> bool {
         let region = world::region_at(pos);
-        self.meshes.contains_key(&region) && !self.dirty.contains(&region)
+        self.meshes.contains_key(&region) && !self.edited.contains(&region)
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -537,6 +646,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        self.cancel_edits();
         self.meshes.clear();
         let gl = unsafe { get_internal_gl() }.quad_context;
         gl.delete_pipeline(self.chunk_pipeline);
@@ -672,50 +782,93 @@ impl Frustum {
     }
 }
 
-struct Neighborhood {
-    cells: Vec<Block>,
+fn affected_regions([x, y, z]: Pos) -> impl Iterator<Item = Region> {
+    let margin = LIGHT_REACH + 1;
+    let [min_x, min_z] = world::region_at([x - margin, y, z - margin]);
+    let [max_x, max_z] = world::region_at([x + margin, y, z + margin]);
+    let distance = |p: i32, region: i32| {
+        let start = region * world::SIDE - 1;
+        let end = start + world::SIDE + 1;
+        (start - p).max(p - end).max(0)
+    };
+    (min_x..=max_x).flat_map(move |i| {
+        (min_z..=max_z)
+            .filter(move |&j| distance(x, i) + distance(z, j) <= LIGHT_REACH)
+            .map(move |j| [i, j])
+    })
 }
 
-impl Neighborhood {
-    const WIDTH: usize = (world::SIDE + 2) as usize;
-    const HEIGHT: usize = (world::MAX_Y - world::MIN_Y + 2) as usize;
+fn build_meshes(area: &MeshArea, region: Region, field: &mut LightField) -> Vec<Mesh> {
+    field.relight(|pos| area.sample(pos));
+    mesh_field(region, field)
+}
 
-    fn around(area: &MeshArea) -> Self {
-        let mut cells = Vec::with_capacity(Self::WIDTH * Self::WIDTH * Self::HEIGHT);
-        for y in world::MIN_Y - 1..=world::MAX_Y {
-            for z in -1..=world::SIDE {
-                for x in -1..=world::SIDE {
-                    cells.push(area.sample([x, y, z]));
-                }
+fn build_batch(
+    areas: &[(Region, MeshArea)],
+    field: &mut LightField,
+    cancelled: impl Fn() -> bool,
+) -> Vec<(Region, Vec<Mesh>)> {
+    if cancelled() {
+        return Vec::new();
+    }
+    if let [(region, area)] = areas {
+        return vec![(*region, build_meshes(area, *region, field))];
+    }
+
+    // Adjacent mesh snapshots overlap. Sample each tile once per edit batch,
+    // including the edit overrides, then reuse it in each bounded light solve.
+    const HEIGHT: usize = (world::MAX_Y - world::MIN_Y) as usize;
+    let mut samples = HashMap::<Region, Vec<Block>>::new();
+    let offsets: [Region; 9] = std::array::from_fn(|i| [i as i32 % 3 - 1, i as i32 / 3 - 1]);
+    areas
+        .iter()
+        .take_while(|_| !cancelled())
+        .map(|&(region, ref area)| {
+            let [rx, rz] = region;
+            let regions = offsets.map(|[dx, dz]| [rx + dx, rz + dz]);
+            for ([dx, dz], region) in offsets.into_iter().zip(regions) {
+                samples.entry(region).or_insert_with(|| {
+                    let mut tile =
+                        Vec::with_capacity(world::SIDE as usize * world::SIDE as usize * HEIGHT);
+                    for z in dz * world::SIDE..(dz + 1) * world::SIDE {
+                        for x in dx * world::SIDE..(dx + 1) * world::SIDE {
+                            for y in world::MIN_Y..world::MAX_Y {
+                                tile.push(area.sample([x, y, z]));
+                            }
+                        }
+                    }
+                    tile
+                });
             }
-        }
-        Self { cells }
-    }
-
-    #[inline]
-    fn get(&self, p: Pos) -> Block {
-        let [x, y, z] = p;
-        self.cells[((y - world::MIN_Y + 1) as usize * Self::WIDTH + (z + 1) as usize) * Self::WIDTH
-            + (x + 1) as usize]
-    }
+            let tiles = regions.map(|region| &samples[&region]);
+            field.relight(|[x, y, z]| {
+                let dx = x.div_euclid(world::SIDE);
+                let dz = z.div_euclid(world::SIDE);
+                let tile = tiles[((dz + 1) * 3 + dx + 1) as usize];
+                let column = z.rem_euclid(world::SIDE) * world::SIDE + x.rem_euclid(world::SIDE);
+                tile[column as usize * HEIGHT + (y - world::MIN_Y) as usize]
+            });
+            (region, mesh_field(region, field))
+        })
+        .collect()
 }
 
-fn build_meshes(area: &MeshArea, region: Region) -> Vec<Mesh> {
+fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
     let origin = [region[0] * world::SIDE, 0, region[1] * world::SIDE];
-    let cached = Neighborhood::around(area);
     let mut meshes = Vec::new();
     let mut mesh = Mesh::default();
-    for y in world::MIN_Y..world::MAX_Y {
-        for z in 0..world::SIDE {
-            for x in 0..world::SIDE {
+    for z in 0..world::SIDE {
+        for x in 0..world::SIDE {
+            for y in world::MIN_Y..world::MAX_Y {
                 let p = [x, y, z];
-                let block = cached.get(p);
+                let block = field.block(LightField::index(p));
                 if block == Block::Air {
                     continue;
                 }
                 for face in &FACES {
                     let adjacent = add(p, face.normal);
-                    let other = cached.get(adjacent);
+                    let adjacent_cell = LightField::index(adjacent);
+                    let other = field.block(adjacent_cell);
                     if !face_visible(block, other) {
                         continue;
                     }
@@ -726,31 +879,31 @@ fn build_meshes(area: &MeshArea, region: Region) -> Vec<Mesh> {
                     let uv = Atlas::face_uv(block, face.normal);
                     let start = add(add(origin, p), face.origin);
                     let fluid = block.is_liquid();
-                    let emitting = matches!(
-                        block,
-                        Block::Crystal | Block::Lamp | Block::Gate | Block::Anchor | Block::Ember
-                    );
-                    let flag = if fluid {
-                        0.5
+                    let emitting = emission(block).is_some();
+                    let material = if fluid {
+                        1
                     } else if emitting {
-                        1.0
+                        2
                     } else {
-                        0.0
+                        0
                     };
+                    let ripple_surface =
+                        fluid && field.block(LightField::index([x, y + 1, z])) == Block::Air;
                     let index = mesh.vertices.len() as u16;
                     for (n, (u, v)) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
                         let corner = add(start, add(scale(face.u, u), scale(face.v, v)));
                         let mut vertex = Vec3::from_array(corner.map(|v| v as f32));
-                        if fluid && corner[1] > y && cached.get([x, y + 1, z]) == Block::Air {
+                        if ripple_surface && corner[1] > y {
                             vertex.y -= 0.16;
                         }
                         let first = add(adjacent, scale(face.u, 2 * u - 1));
                         let second = add(adjacent, scale(face.v, 2 * v - 1));
                         let diagonal = add(first, scale(face.v, 2 * v - 1));
-                        let ao = corner_light(
-                            cached.get(first),
-                            cached.get(second),
-                            cached.get(diagonal),
+                        let (ao, [sky, warm, cool]) = field.corner(
+                            adjacent_cell,
+                            LightField::index(first),
+                            LightField::index(second),
+                            LightField::index(diagonal),
                         );
                         let shade = if emitting {
                             0.95 * face.light.sqrt()
@@ -759,8 +912,13 @@ fn build_meshes(area: &MeshArea, region: Region) -> Vec<Mesh> {
                         };
                         mesh.vertices.push(TerrainVertex {
                             position: vertex.to_array(),
-                            uv: uv[n].to_array(),
-                            color: Color::new(shade, shade, shade, flag).into(),
+                            texcoord: [
+                                (uv[n].x * 32767.0 + 0.5) as u16,
+                                (uv[n].y * 32767.0 + 0.5) as u16,
+                                material,
+                                0,
+                            ],
+                            lighting: [(shade * 255.0) as u8, sky, warm, cool],
                         });
                     }
                     mesh.indices
@@ -796,15 +954,6 @@ fn face_visible(block: Block, other: Block) -> bool {
     block != other && !other.opaque()
 }
 
-fn corner_light(a: Block, b: Block, c: Block) -> f32 {
-    let occupancy = if a.opaque() && b.opaque() {
-        3
-    } else {
-        u8::from(a.opaque()) + u8::from(b.opaque()) + u8::from(c.opaque())
-    };
-    1.0 - 0.125 * occupancy as f32
-}
-
 fn add(a: Pos, b: Pos) -> Pos {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -815,18 +964,20 @@ fn scale(a: Pos, s: i32) -> Pos {
 
 const CHUNK_VERTEX: &str = r#"#version 100
 attribute vec3 position;
-attribute vec2 texcoord;
-attribute vec4 color0;
+attribute vec4 texcoord;
+attribute vec4 baked;
 uniform mat4 Projection;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
+varying float material;
 void main() {
     vec4 p = vec4(position, 1.0);
     gl_Position = Projection * p;
     world = p.xyz;
-    tile = texcoord;
-    light = color0 / 255.0;
+    tile = texcoord.xy / 32767.0;
+    light = baked / 255.0;
+    material = texcoord.z;
 }
 "#;
 
@@ -841,21 +992,31 @@ uniform vec2 FogBand;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
+varying float material;
 void main() {
-    vec3 ink = texture2D(Texture, tile).rgb * light.rgb;
-    if (light.a > 0.35 && light.a < 0.65) {
+    vec3 ink = texture2D(Texture, tile).rgb * light.x;
+    if (material > 0.5 && material < 1.5) {
         vec2 p = floor(world.xz * 16.0) / 16.0;
         float ripple = sin(p.x * 2.4 + p.y * 1.4 - Time * 1.25) *
                        cos(p.y * 3.2 - p.x * 0.45 + Time * 0.9);
         ink += vec3(0.045, 0.075, 0.077) * smoothstep(0.5, 0.97, ripple);
-    } else if (light.a > 0.65) {
+    } else if (material > 1.5) {
         ink *= 1.02 + 0.12 * sin(Time * 2.0 + world.x * 0.73 + world.z * 0.61);
     }
-    vec3 grade = light.a > 0.65 ? mix(Ambient, vec3(1.0), 0.82) : Ambient;
+    float sky = light.y;
+    vec3 grade = mix(vec3(0.12, 0.135, 0.17), Ambient, sky);
+    vec3 warm = light.z * vec3(1.17, 0.84, 0.48);
+    vec3 cool = light.w * vec3(0.45, 0.86, 1.15);
+    vec3 local = max(warm, cool) + 0.25 * min(warm, cool);
+    grade = max(grade, local);
+    if (material > 1.5) {
+        grade = mix(grade, vec3(1.0), 0.82);
+    }
     ink *= grade;
     float d = distance(world, Eye);
     float fog = smoothstep(FogBand.x, FogBand.y, d);
-    gl_FragColor = vec4(mix(ink, Fog, fog * 0.99), 1.0);
+    vec3 haze = mix(vec3(0.023, 0.030, 0.045), Fog, sky);
+    gl_FragColor = vec4(mix(ink, haze, fog * 0.99), 1.0);
 }
 "#;
 
@@ -955,6 +1116,56 @@ mod tests {
         assert!(face_visible(Block::Stone, Block::Water));
         assert!(face_visible(Block::Stone, Block::Air));
         assert!(!face_visible(Block::Water, Block::Stone));
+    }
+
+    #[test]
+    fn lamp_edits_batch_across_chunk_edges_and_respect_the_light_reach() {
+        let affected: HashSet<_> = affected_regions([15, 0, 15]).collect();
+        assert_eq!(affected, HashSet::from([[0, 0], [1, 0], [0, 1], [1, 1]]));
+        assert!(affected_regions([-2, 0, 6]).any(|region| region == [0, 0]));
+        assert!(affected_regions([30, 0, 6]).any(|region| region == [0, 0]));
+        assert!(!affected_regions([31, 0, 6]).any(|region| region == [0, 0]));
+        assert!(!affected_regions([27, 0, 22]).any(|region| region == [0, 0]));
+    }
+
+    #[test]
+    fn adjacent_meshes_bake_identical_cave_floor_light_before_and_after_an_edit() {
+        fn seam_light(region: Region, lamp: bool, field: &mut LightField) -> [[u8; 4]; 15] {
+            field.relight(|[x, y, z]| match [x + region[0] * world::SIDE, y, z] {
+                [12, 1, 7] if lamp => Block::Lamp,
+                [21, 1, 8] => Block::Crystal,
+                [_, 1..=3, _] => Block::Air,
+                _ => Block::Stone,
+            });
+            let mut seam = [[0; 4]; 15];
+            for v in mesh_field(region, field)
+                .into_iter()
+                .flat_map(|m| m.vertices)
+            {
+                let [x, y, z] = v.position;
+                if x == 16.0 && y == 1.0 && (1.0..16.0).contains(&z) {
+                    let sample = &mut seam[z as usize - 1];
+                    if *sample != [0; 4] {
+                        assert_eq!(*sample, v.lighting);
+                    }
+                    *sample = v.lighting;
+                }
+            }
+            seam
+        }
+
+        let mut field = LightField::new();
+        let lit = seam_light([0, 0], true, &mut field);
+        assert_eq!(lit, seam_light([1, 0], true, &mut field));
+        let dark = seam_light([0, 0], false, &mut field);
+        assert_eq!(dark, seam_light([1, 0], false, &mut field));
+        assert!(lit[6][2] > 100 && dark[6][2] == 0);
+        assert!(dark[7][3] > 20);
+        assert!(
+            lit.iter()
+                .chain(&dark)
+                .all(|light| light[0] > 0 && light[1] == 0)
+        );
     }
 
     #[test]

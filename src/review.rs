@@ -1,4 +1,7 @@
+mod living_sequence;
 mod workshop_sequence;
+
+pub use living_sequence::{benchmark as benchmark_terrain, record as record_terrain};
 
 pub use workshop_sequence::benchmark as benchmark_workshop;
 

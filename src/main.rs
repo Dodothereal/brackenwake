@@ -4,6 +4,7 @@ mod close_save;
 mod environment;
 mod equipment;
 mod fauna;
+mod ground_fauna;
 mod inventory;
 mod player;
 mod render;
@@ -27,11 +28,12 @@ use macroquad::prelude::*;
 use crate::art::Atlas;
 use crate::equipment::Mining;
 use crate::fauna::Fauna;
+use crate::ground_fauna::GroundFauna;
 use crate::inventory::BELT;
 use crate::player::{Hit, Movement, raycast};
 use crate::render::Renderer;
 use crate::session::{DEFAULT_SEED, Expedition};
-use crate::ui::Hud;
+use crate::ui::{Hud, SurveyBearing};
 use crate::vitals::{Exposure, VitalEvent};
 use crate::weather_art::WeatherArt;
 use crate::world::{Block, Pos, Realm};
@@ -46,26 +48,36 @@ const HELP: &str = "Brackenwake
   --seed NUMBER          World seed for a new expedition
   --save PATH            Read and write this expedition (default: saves/trail.json)
   --capture DIRECTORY    Record the reproducible review route in a fresh expedition
+  --capture-terrain DIRECTORY
+                        Record exploration, weather, and wildlife in all three realms
   --encoder FFMPEG       Encode the capture route to H.264 video using this executable
   --benchmark PATH      Write timings for 720 warmed frames across the three realms
   --benchmark-route PATH
                         Measure terrain streaming during travel and traversal
   --benchmark-workshop PATH
                         Measure an operating cache, runway and kiln circuit
+  --benchmark-terrain PATH
+                        Compare clear conditions with peak weather across the realms
   --help                 Print these arguments";
 
 struct Options {
     seed: u64,
     save: PathBuf,
-    capture: Option<PathBuf>,
+    capture: Option<(Capture, PathBuf)>,
     encoder: Option<PathBuf>,
     benchmark: Option<(Benchmark, PathBuf)>,
+}
+
+enum Capture {
+    Expedition,
+    LivingTerrain,
 }
 
 enum Benchmark {
     Warmed,
     Traversal,
     Workshop,
+    LivingTerrain,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,15 +114,29 @@ fn options() -> Result<Option<Options>, String> {
                     .ok_or("seed must be an unsigned integer")?
             }
             "--save" => options.save = value()?.into(),
-            "--capture" => options.capture = Some(value()?.into()),
+            "--capture" | "--capture-terrain" => {
+                if options.capture.is_some() {
+                    return Err("select one capture mode".into());
+                }
+                let mode = if flag == "--capture" {
+                    Capture::Expedition
+                } else {
+                    Capture::LivingTerrain
+                };
+                options.capture = Some((mode, value()?.into()));
+            }
             "--encoder" => options.encoder = Some(value()?.into()),
-            "--benchmark" | "--benchmark-route" | "--benchmark-workshop" => {
+            "--benchmark"
+            | "--benchmark-route"
+            | "--benchmark-workshop"
+            | "--benchmark-terrain" => {
                 if options.benchmark.is_some() {
                     return Err("select one benchmarking mode".into());
                 }
                 let mode = match flag {
                     "--benchmark-route" => Benchmark::Traversal,
                     "--benchmark-workshop" => Benchmark::Workshop,
+                    "--benchmark-terrain" => Benchmark::LivingTerrain,
                     _ => Benchmark::Warmed,
                 };
                 options.benchmark = Some((mode, value()?.into()));
@@ -119,10 +145,10 @@ fn options() -> Result<Option<Options>, String> {
         }
     }
     if options.capture.is_none() && options.encoder.is_some() {
-        return Err("--encoder requires --capture".into());
+        return Err("--encoder requires a capture mode".into());
     }
     if options.capture.is_some() && options.benchmark.is_some() {
-        return Err("--capture and --benchmark are distinct runs".into());
+        return Err("capture and benchmark modes are distinct runs".into());
     }
     Ok(Some(options))
 }
@@ -197,10 +223,15 @@ fn main() {
 async fn run(game: Expedition, settings: Options) {
     let atlas = Atlas::new();
     let mut state = Live::new(game);
-    if let Some(dir) = settings.capture {
-        if let Err(error) =
-            review::record(&mut state, &atlas, &dir, settings.encoder.as_deref()).await
-        {
+    if let Some((mode, dir)) = settings.capture {
+        let encoder = settings.encoder.as_deref();
+        let recording = match mode {
+            Capture::Expedition => review::record(&mut state, &atlas, &dir, encoder).await,
+            Capture::LivingTerrain => {
+                review::record_terrain(&mut state, &atlas, &dir, encoder).await
+            }
+        };
+        if let Err(error) = recording {
             eprintln!("Capture failed: {error}");
             std::process::exit(1);
         }
@@ -211,6 +242,7 @@ async fn run(game: Expedition, settings: Options) {
             Benchmark::Warmed => review::benchmark(&mut state, &atlas, &path).await,
             Benchmark::Traversal => review::benchmark_route(&mut state, &atlas, &path).await,
             Benchmark::Workshop => review::benchmark_workshop(&mut state, &atlas, &path).await,
+            Benchmark::LivingTerrain => review::benchmark_terrain(&mut state, &atlas, &path).await,
         };
         if let Err(error) = report {
             eprintln!("Benchmark failed: {error}");
@@ -473,6 +505,7 @@ struct Live {
     stride: f32,
     chips: Vec<Chip>,
     fauna: Fauna,
+    ground_fauna: GroundFauna,
     weather_art: WeatherArt,
     hurt: f32,
     mining: Mining,
@@ -489,6 +522,7 @@ impl Live {
             stride: 0.0,
             chips: Vec::new(),
             fauna: Fauna::new(),
+            ground_fauna: GroundFauna::new(),
             weather_art: WeatherArt::new(),
             hurt: 0.0,
             mining: Mining::default(),
@@ -552,8 +586,13 @@ impl Live {
             chip.center += chip.velocity * dt;
         }
         self.chips.retain(|c| c.age < 0.5);
+        self.ground_fauna
+            .tick(dt, self.game.player.position, &self.game.terrain);
         self.game.workshop_step();
         self.game.environment_step();
+        if let Some(cave) = self.game.survey_cave() {
+            self.notify(format!("{cave} surveyed"), time);
+        }
     }
 
     fn recover(&mut self, time: f32) {
@@ -728,11 +767,33 @@ impl Live {
         true
     }
 
+    fn survey_bearing(&self) -> Option<SurveyBearing> {
+        let cave = self.game.terrain.cave_route()?;
+        let target = Vec3::from_array(cave.entrance.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
+        let offset = target - self.game.player.position;
+        let distance = offset.length();
+        if distance > 92.0 {
+            return None;
+        }
+        let heading = if offset.xz().length_squared() > 0.01 {
+            -offset.x.atan2(offset.z).to_degrees()
+        } else {
+            -self.game.player.yaw.to_degrees()
+        };
+        Some(SurveyBearing {
+            name: cave.name,
+            heading,
+            distance: distance.round() as u32,
+            surveyed: self.game.cave_surveyed(),
+        })
+    }
+
     fn arrive(&mut self, realm: Realm, time: f32) {
         self.game.travel(realm);
         self.renderer.clear();
         self.chips.clear();
         self.fauna.clear();
+        self.ground_fauna.clear();
         self.mining.reset();
         self.travel_flash = 1.0;
         self.notify(format!("Reached {}", realm.name()), time);
@@ -759,6 +820,7 @@ impl Live {
         self.fauna
             .tick(now, self.game.player.position, &self.game.terrain);
         self.fauna.draw(now, ambient);
+        self.ground_fauna.draw(ambient);
         let phase = self.game.workshop_phase();
         let coords = self.game.player.position.floor().as_ivec3().to_array();
         let mut fixtures: Vec<_> = self
@@ -843,6 +905,7 @@ impl Live {
                 health: self.game.vitals.health(),
                 breath: self.game.vitals.breath(),
                 equipment: self.game.equipment.equipped(),
+                survey: self.survey_bearing(),
             },
             &self.game.inventory,
             atlas,

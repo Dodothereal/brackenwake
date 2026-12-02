@@ -64,11 +64,15 @@ struct Save {
     workshop_ticks: [u8; 3],
     #[serde(default)]
     environment_ticks: u64,
+    #[serde(default)]
+    surveyed_caves: [bool; 3],
 }
 
 pub struct Terrain {
     pub seed: u64,
     pub realm: Realm,
+    generator: u32,
+    cave: Option<world::CaveRoute>,
     pub chunks: HashMap<Region, Arc<Chunk>>,
     edits: HashMap<(Realm, Region), Arc<HashMap<Pos, Block>>>,
 }
@@ -98,18 +102,37 @@ impl MeshArea {
 
 impl Terrain {
     pub fn new(seed: u64, realm: Realm) -> Self {
+        Self::with_generator(seed, realm, world::GENERATOR_VERSION)
+    }
+
+    fn with_generator(seed: u64, realm: Realm, generator: u32) -> Self {
         Self {
             seed,
             realm,
+            generator,
+            cave: (generator >= 2).then(|| world::cave_route(seed, realm)),
             chunks: HashMap::new(),
             edits: HashMap::new(),
         }
     }
 
+    pub fn generator_version(&self) -> u32 {
+        self.generator
+    }
+
+    pub fn cave_route(&self) -> Option<&world::CaveRoute> {
+        self.cave.as_ref()
+    }
+
     pub fn prepare(&mut self, region: Region) {
-        self.chunks
-            .entry(region)
-            .or_insert_with(|| Arc::new(world::generate(self.seed, self.realm, region)));
+        self.chunks.entry(region).or_insert_with(|| {
+            Arc::new(world::generate_versioned(
+                self.seed,
+                self.realm,
+                region,
+                self.generator,
+            ))
+        });
     }
 
     pub fn mesh_area(&mut self, center: Region) -> MeshArea {
@@ -184,6 +207,7 @@ impl Terrain {
 
     pub fn enter(&mut self, realm: Realm) {
         self.realm = realm;
+        self.cave = (self.generator >= 2).then(|| world::cave_route(self.seed, realm));
         self.chunks.clear();
     }
 
@@ -209,6 +233,7 @@ pub struct Expedition {
     workshop: HashMap<Realm, BTreeMap<Pos, Machine>>,
     workshop_ticks: [u8; 3],
     environment_ticks: u64,
+    surveyed_caves: [bool; 3],
 }
 
 impl Expedition {
@@ -225,6 +250,7 @@ impl Expedition {
             workshop: HashMap::new(),
             workshop_ticks: [0; 3],
             environment_ticks: 0,
+            surveyed_caves: [false; 3],
         }
     }
 
@@ -375,12 +401,33 @@ impl Expedition {
             .filter(move |(pos, _)| (pos[1] - y).abs() <= radius && (pos[2] - z).abs() <= radius)
     }
 
+    pub fn cave_surveyed(&self) -> bool {
+        self.surveyed_caves[self.terrain.realm as usize]
+    }
+
+    pub fn survey_cave(&mut self) -> Option<&'static str> {
+        if self.cave_surveyed() || self.player.flying || !self.player.grounded {
+            return None;
+        }
+        let cave = self.terrain.cave_route()?;
+        let chamber = Vec3::from_array(cave.chamber.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
+        if chamber.distance_squared(self.player.position) > 2.45_f32.powi(2) {
+            return None;
+        }
+        self.surveyed_caves[self.terrain.realm as usize] = true;
+        Some(cave.name)
+    }
+
     pub fn environment_step(&mut self) {
         self.environment_ticks = self.environment_ticks.saturating_add(1);
     }
 
     pub fn light(&self) -> crate::environment::Light {
         crate::environment::light(self.terrain.realm, self.environment_ticks)
+    }
+
+    pub fn set_environment_tick_for_review(&mut self, tick: u64) {
+        self.environment_ticks = tick;
     }
 
     pub fn weather(&self) -> crate::environment::Weather {
@@ -469,7 +516,9 @@ impl Expedition {
 
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let save: Save = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-        if !(1..=SCHEMA).contains(&save.schema) || save.generator != world::GENERATOR_VERSION {
+        if !(1..=SCHEMA).contains(&save.schema)
+            || !(1..=world::GENERATOR_VERSION).contains(&save.generator)
+        {
             return Err(
                 "this expedition was written with an unsupported save or terrain version".into(),
             );
@@ -497,7 +546,7 @@ impl Expedition {
         {
             return Err("the expedition contains invalid player, kit, or terrain data".into());
         }
-        let mut terrain = Terrain::new(save.seed, save.realm);
+        let mut terrain = Terrain::with_generator(save.seed, save.realm, save.generator);
         let mut cache_blocks = Vec::new();
         let mut machine_blocks = 0;
         for edit in save.edits {
@@ -568,6 +617,7 @@ impl Expedition {
             workshop,
             workshop_ticks: save.workshop_ticks,
             environment_ticks: save.environment_ticks,
+            surveyed_caves: save.surveyed_caves,
         })
     }
 
@@ -581,7 +631,7 @@ impl Expedition {
                 &mut writer,
                 &Save {
                     schema: SCHEMA,
-                    generator: world::GENERATOR_VERSION,
+                    generator: self.terrain.generator_version(),
                     seed: self.terrain.seed,
                     realm: self.terrain.realm,
                     location: self.player.position.to_array(),
@@ -596,6 +646,7 @@ impl Expedition {
                     workshop: self.stored_machines(),
                     workshop_ticks: self.workshop_ticks,
                     environment_ticks: self.environment_ticks,
+                    surveyed_caves: self.surveyed_caves,
                 },
             )?;
             writer.flush()?;
@@ -724,6 +775,7 @@ mod tests {
         let mut data: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         data["schema"] = 1.into();
+        data["generator"] = 1.into();
         for field in [
             "vitals",
             "equipment",
@@ -731,6 +783,7 @@ mod tests {
             "workshop",
             "workshop_ticks",
             "environment_ticks",
+            "surveyed_caves",
         ] {
             data.as_object_mut().unwrap().remove(field);
         }
@@ -744,6 +797,64 @@ mod tests {
         loaded.save(&path).unwrap();
         let latest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(latest["schema"], SCHEMA);
+        assert_eq!(latest["generator"], 1);
+    }
+
+    #[test]
+    fn expedition_keeps_a_legacy_generator_on_travel_and_resave() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v1-terrain.json");
+        let game = Expedition::new(DEFAULT_SEED);
+        game.save(&path).unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["schema"] = 4.into();
+        data["generator"] = 1.into();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut loaded = Expedition::load(&path).unwrap();
+        let absolute = [-23, 9, 17];
+        let region = world::region_at(absolute);
+        for realm in Realm::ALL {
+            loaded.travel(realm);
+            loaded.terrain.prepare(region);
+            let legacy = world::generate_versioned(DEFAULT_SEED, realm, region, 1);
+            let active = &loaded.terrain.chunks[&region];
+            for x in 0..world::SIDE {
+                for z in 0..world::SIDE {
+                    for y in world::MIN_Y..world::MAX_Y {
+                        assert_eq!(active.get(x, y, z), legacy.get(x, y, z));
+                    }
+                }
+            }
+        }
+        loaded.save(&path).unwrap();
+        let restored = Expedition::load(&path).unwrap();
+        assert_eq!(restored.terrain.generator_version(), 1);
+        assert!(game.terrain.generator_version() > restored.terrain.generator_version());
+    }
+
+    #[test]
+    fn cave_survey_requires_a_grounded_visit_and_persists_by_realm() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survey.json");
+        let mut game = Expedition::new(DEFAULT_SEED);
+        let cave = game.terrain.cave_route().unwrap();
+        let name = cave.name;
+        game.player.position = Vec3::from_array(cave.chamber.map(|n| n as f32));
+        game.player.flying = true;
+        assert_eq!(game.survey_cave(), None);
+        game.player.flying = false;
+        assert_eq!(game.survey_cave(), None);
+        game.player.grounded = true;
+        assert_eq!(game.survey_cave(), Some(name));
+        assert_eq!(game.survey_cave(), None);
+        game.travel(Realm::Cinderdeep);
+        assert!(!game.cave_surveyed());
+        game.save(&path).unwrap();
+        let mut loaded = Expedition::load(&path).unwrap();
+        assert!(!loaded.cave_surveyed());
+        loaded.travel(Realm::Lowlands);
+        assert!(loaded.cave_surveyed());
     }
 
     #[test]

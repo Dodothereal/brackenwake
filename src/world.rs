@@ -1,7 +1,13 @@
+mod caves;
+#[cfg(test)]
+mod caves_tests;
+
+pub use caves::{CaveRoute, cave_route, cave_walkable};
+
 pub const SIDE: i32 = 16;
 pub const MIN_Y: i32 = -24;
 pub const MAX_Y: i32 = 64;
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 
 pub type Pos = [i32; 3];
 pub type Region = [i32; 2];
@@ -171,11 +177,22 @@ pub fn region_at([x, _, z]: Pos) -> Region {
 }
 
 pub fn generate(seed: u64, realm: Realm, region: Region) -> Chunk {
-    generate_at(
-        seed,
-        realm,
-        region.map(|coord| i64::from(coord) * i64::from(SIDE)),
-    )
+    generate_at(seed, realm, region_origin(region), GENERATOR_VERSION)
+}
+
+/// Reconstructs base terrain for a saved generator version.
+///
+/// The caller must validate the save's version before generating its chunks.
+/// A version other than 1 uses the current terrain.
+pub fn generate_versioned(seed: u64, realm: Realm, region: Region, version: u32) -> Chunk {
+    match version {
+        1 => generate_at(seed, realm, region_origin(region), 1),
+        _ => generate(seed, realm, region),
+    }
+}
+
+fn region_origin(region: Region) -> Point {
+    region.map(|coord| i64::from(coord) * i64::from(SIDE))
 }
 
 pub fn spawn(seed: u64, realm: Realm) -> Pos {
@@ -192,14 +209,18 @@ pub fn spawn(seed: u64, realm: Realm) -> Pos {
     [0, ground + 1, 0]
 }
 
-fn generate_at(seed: u64, realm: Realm, origin: Point) -> Chunk {
+fn generate_at(seed: u64, realm: Realm, origin: Point, version: u32) -> Chunk {
     let mut chunk = Chunk {
         blocks: vec![Air; (SIDE * SIDE) as usize * HEIGHT].into_boxed_slice(),
     };
+    let legacy = version == 1;
     match realm {
-        Realm::Lowlands => generate_lowlands(seed, origin, &mut chunk),
-        Realm::Cinderdeep => generate_cinderdeep(seed, origin, &mut chunk),
-        Realm::Skyreach => generate_skyreach(seed, origin, &mut chunk),
+        Realm::Lowlands => generate_lowlands(seed, origin, &mut chunk, legacy),
+        Realm::Cinderdeep => generate_cinderdeep(seed, origin, &mut chunk, legacy),
+        Realm::Skyreach => generate_skyreach(seed, origin, &mut chunk, legacy),
+    }
+    if !legacy {
+        caves::stamp(seed, realm, origin, &mut chunk);
     }
     chunk
 }
@@ -341,7 +362,7 @@ fn lowlands(seed: u64, p: Point) -> Lowland {
     Lowland { top, cap, subsoil }
 }
 
-fn generate_lowlands(seed: u64, origin: Point, chunk: &mut Chunk) {
+fn generate_lowlands(seed: u64, origin: Point, chunk: &mut Chunk, legacy: bool) {
     paint_columns(chunk, origin, |p, column| {
         let land = lowlands(seed, p);
         fill(column, MIN_Y, land.top, Stone);
@@ -351,16 +372,18 @@ fn generate_lowlands(seed: u64, origin: Point, chunk: &mut Chunk) {
 
         // Ribbon-shaped tunnels and deeper chambers use two-dimensional
         // fields for their width and elevation, then carve vertical spans.
-        let tunnel = noise(seed ^ 0x14, p, 29).abs();
-        if tunnel < 0.22 {
-            let center = -8 + (noise(seed ^ 0x15, p, 24) * 10.0).round() as i32;
-            let radius = 1 + ((0.22 - tunnel) * 19.0) as i32;
-            fill(
-                column,
-                (center - radius).max(MIN_Y + 2),
-                (center + radius).min(land.top - 5),
-                Air,
-            );
+        if legacy {
+            let tunnel = noise(seed ^ 0x14, p, 29).abs();
+            if tunnel < 0.22 {
+                let center = -8 + (noise(seed ^ 0x15, p, 24) * 10.0).round() as i32;
+                let radius = 1 + ((0.22 - tunnel) * 19.0) as i32;
+                fill(
+                    column,
+                    (center - radius).max(MIN_Y + 2),
+                    (center + radius).min(land.top - 5),
+                    Air,
+                );
+            }
         }
         let chamber = mound(p, [-26, 13], [14.0, 10.0]);
         if chamber > 0.0 && land.top > WATER_Y {
@@ -390,7 +413,8 @@ fn generate_lowlands(seed: u64, origin: Point, chunk: &mut Chunk) {
         let bits = hash(seed ^ 0x16, cell);
         let p = jittered(cell, 13, bits);
         let [x, z] = p;
-        let view = (-9..=9).contains(&x) && (-10..22).contains(&z);
+        let view_start = if legacy { -10 } else { -21 };
+        let view = (-9..=9).contains(&x) && (view_start..22).contains(&z);
         if view
             || bits % 10 >= 5
             || TREES
@@ -562,7 +586,7 @@ impl Vault {
     }
 }
 
-fn generate_cinderdeep(seed: u64, origin: Point, chunk: &mut Chunk) {
+fn generate_cinderdeep(seed: u64, origin: Point, chunk: &mut Chunk, legacy: bool) {
     let spires: Vec<_> = [
         Spire {
             center: [-20, 33],
@@ -659,7 +683,7 @@ fn generate_cinderdeep(seed: u64, origin: Point, chunk: &mut Chunk) {
             if vent || (seams && floor < 9) {
                 fill(column, floor - 1, floor, Ember);
             }
-            if (heat + 0.4 * fracture).abs() < 0.21 {
+            if legacy && (heat + 0.4 * fracture).abs() < 0.21 {
                 let ceiling = -3 + (fracture * 4.0) as i32;
                 fill(column, ceiling - 5, ceiling.min(floor - 4), Air);
             }
@@ -729,7 +753,7 @@ fn island_bounds(seed: u64, island: Island, p: Point) -> Option<(i32, i32)> {
     Some(((top - depth).floor() as i32, top.floor() as i32))
 }
 
-fn generate_skyreach(seed: u64, origin: Point, chunk: &mut Chunk) {
+fn generate_skyreach(seed: u64, origin: Point, chunk: &mut Chunk, legacy: bool) {
     let islands: Vec<_> = [
         START_ISLAND,
         Island {
@@ -837,6 +861,9 @@ fn generate_skyreach(seed: u64, origin: Point, chunk: &mut Chunk) {
             fill(column, lowest - 2 - (bits % 3) as i32, lowest - 1, Crystal);
         }
     });
+    if !legacy {
+        caves::stamp_shelves(seed, origin, chunk, &islands);
+    }
 }
 
 #[cfg(test)]
@@ -907,7 +934,7 @@ mod tests {
 
         for realm in Realm::ALL {
             for origin @ [ox, oz] in [[-24, -8], [-8, 40], [-40, 8], [-296, 248]] {
-                let reference = generate_at(67_309, realm, origin);
+                let reference = generate_at(67_309, realm, origin, GENERATOR_VERSION);
                 let corner = region_at([ox as i32, 0, oz as i32]);
                 for dz in 0..=1 {
                     for dx in 0..=1 {
