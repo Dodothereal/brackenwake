@@ -300,12 +300,15 @@ async fn run(game: Expedition, settings: Options) {
 
         let click = is_mouse_button_pressed(MouseButton::Left);
         let mut just_focused = false;
-        if is_key_pressed(KeyCode::Escape) {
+        let searching = matches!(panel, Some(Panel::FieldKit)) && ui::recipe_search_active();
+        if !searching && is_key_pressed(KeyCode::Escape) {
             release_mouse();
             panel = None;
             focused = false;
             pending_jump = false;
-        } else if is_key_pressed(KeyCode::E) || (panel.is_some() && is_key_pressed(KeyCode::T)) {
+        } else if !searching
+            && (is_key_pressed(KeyCode::E) || (panel.is_some() && is_key_pressed(KeyCode::T)))
+        {
             if panel.take().is_some() {
                 focused = true;
                 grab_mouse();

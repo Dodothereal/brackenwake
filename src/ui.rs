@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use macroquad::prelude::*;
 
@@ -496,6 +496,106 @@ const RECIPE_Y: f32 = 126.0;
 const RECIPE_W: f32 = 376.0;
 const RECIPE_STEP: f32 = 60.0;
 const VISIBLE_RECIPES: usize = 6;
+const RECIPE_SEARCH: Rect = Rect::new(694.0, 84.0, 128.0, 27.0);
+const CLEAR_SEARCH: Rect = Rect::new(799.0, 84.0, 23.0, 27.0);
+
+struct RecipeSearch {
+    query: String,
+    active: bool,
+}
+
+impl RecipeSearch {
+    fn update(&mut self, pointer: Vec2, left: bool) {
+        if (left && RECIPE_SEARCH.contains(pointer))
+            || is_key_pressed(KeyCode::Slash) && !self.active
+        {
+            if !self.active {
+                while get_char_pressed().is_some() {}
+                self.active = true;
+            }
+        } else if left || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Escape) {
+            self.active = false;
+        }
+        if !self.active {
+            return;
+        }
+        let mut changed = false;
+        if left && CLEAR_SEARCH.contains(pointer) && !self.query.is_empty() {
+            self.query.clear();
+            changed = true;
+        } else if is_key_pressed(KeyCode::Backspace) && !self.query.is_empty() {
+            self.query.pop();
+            changed = true;
+        }
+        while let Some(typed) = get_char_pressed() {
+            if self.query.len() < 30
+                && (typed.is_ascii_alphanumeric() || matches!(typed, ' ' | '-'))
+            {
+                self.query.push(typed.to_ascii_lowercase());
+                changed = true;
+            }
+        }
+        if changed {
+            RECIPE_SCROLL.set(0);
+        }
+    }
+
+    fn matches(&self, recipe: &Recipe) -> bool {
+        self.query.split_ascii_whitespace().all(|word| {
+            let contains = |text: &str| {
+                text.as_bytes()
+                    .windows(word.len())
+                    .any(|part| part.eq_ignore_ascii_case(word.as_bytes()))
+            };
+            contains(recipe.name)
+                || contains(recipe.output.block.name())
+                || recipe
+                    .inputs
+                    .iter()
+                    .any(|(block, _)| contains(block.name()))
+        })
+    }
+
+    fn draw(&self, c: Canvas) {
+        c.rect(RECIPE_SEARCH, WELL);
+        c.outline(RECIPE_SEARCH, if self.active { TEAL } else { RULE });
+        let label = if self.query.is_empty() {
+            "/  Find"
+        } else {
+            &self.query
+        };
+        c.fit(
+            label,
+            RECIPE_SEARCH.x + 8.0,
+            RECIPE_SEARCH.y + 18.0,
+            14,
+            RECIPE_SEARCH.w - 24.0,
+            if self.query.is_empty() {
+                MUTED
+            } else {
+                PARCHMENT
+            },
+        );
+        if !self.query.is_empty() {
+            c.center(
+                "x",
+                CLEAR_SEARCH.center().x,
+                RECIPE_SEARCH.y + 18.0,
+                15,
+                AMBER,
+            );
+        } else if self.active {
+            let x = RECIPE_SEARCH.right() - 8.0;
+            c.line(
+                x,
+                RECIPE_SEARCH.y + 7.0,
+                x,
+                RECIPE_SEARCH.bottom() - 7.0,
+                TEAL,
+            );
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum CraftNotice {
@@ -567,12 +667,18 @@ thread_local! {
     static POCKET_DRAG: Cell<Option<PocketDrag>> = const { Cell::new(None) };
     static RECENT_PICKUP: Cell<Option<(usize, f64)>> = const { Cell::new(None) };
     static RECIPE_SCROLL: Cell<usize> = const { Cell::new(0) };
+    static SEARCH: RefCell<RecipeSearch> = const { RefCell::new(RecipeSearch { query: String::new(), active: false }) };
     static CRAFT_NOTICE: Cell<Option<(CraftNotice, f64)>> = const { Cell::new(None) };
 }
 
 pub fn reset_field_kit_pointer() {
     POCKET_DRAG.set(None);
     RECENT_PICKUP.set(None);
+    SEARCH.with_borrow_mut(|search| search.active = false);
+}
+
+pub fn recipe_search_active() -> bool {
+    SEARCH.with_borrow(|search| search.active)
 }
 
 fn update_pocket_drag(inventory: &mut Inventory, hovered: Option<usize>) -> bool {
@@ -642,8 +748,15 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
 
     let hovered_slot = (0..SLOTS).find(|&index| slot_rect(index).contains(pointer));
-    let start_recipe = scroll_recipes(pointer, left);
-    let shown = &RECIPES[start_recipe..(start_recipe + VISIBLE_RECIPES).min(RECIPES.len())];
+    let matching: Vec<_> = SEARCH.with_borrow_mut(|search| {
+        search.update(pointer, left);
+        RECIPES
+            .iter()
+            .filter(|recipe| search.matches(recipe))
+            .collect()
+    });
+    let start_recipe = scroll_recipes(pointer, left, matching.len());
+    let shown = &matching[start_recipe..(start_recipe + VISIBLE_RECIPES).min(matching.len())];
     let hovered_recipe = shown
         .iter()
         .enumerate()
@@ -706,7 +819,8 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         viewport.y,
         Color::new(0.025, 0.050, 0.044, 0.70),
     );
-    draw_kit_frame(c, inventory);
+    draw_kit_frame(c, inventory, matching.len());
+    SEARCH.with_borrow(|search| search.draw(c));
     if let Some((notice, expires)) = CRAFT_NOTICE.get().filter(|&(_, end)| get_time() < end) {
         let alpha = ((expires - get_time()) * 4.0).clamp(0.0, 1.0) as f32;
         c.diamond(649.0, 39.0, 3.0, Color { a: alpha, ..TEAL });
@@ -745,7 +859,10 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             hovered_recipe.is_some_and(|(active, _)| active == row),
         );
     }
-    draw_scroll(c, pointer, start_recipe);
+    if shown.is_empty() {
+        c.center("No recipes match", 761.0, 213.0, 21, MUTED);
+    }
+    draw_scroll(c, pointer, start_recipe, matching.len());
 
     if let Some(stack) = inventory.cursor {
         let name = stack.block.name();
@@ -770,7 +887,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
     feedback
 }
 
-fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
+fn draw_kit_frame(c: Canvas, inventory: &Inventory, recipe_count: usize) {
     c.plate(Rect::new(0.0, 0.0, KIT_W, KIT_H));
     c.rect(Rect::new(1.0, 1.0, KIT_W - 2.0, 74.0), SPRUCE);
     c.outline(Rect::new(8.0, 8.0, KIT_W - 16.0, KIT_H - 16.0), RULE);
@@ -807,7 +924,7 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
         let next = shortcut(c, next + 18.0, 507.0, "Drag", "Spread");
         shortcut(c, next + 17.0, 507.0, "Double click", "Gather stacks");
     }
-    if RECIPES.len() > VISIBLE_RECIPES {
+    if recipe_count > VISIBLE_RECIPES {
         shortcut(c, 850.0, 507.0, "Wheel", "Recipes");
     }
 }
@@ -951,8 +1068,8 @@ fn draw_recipe(
     );
 }
 
-fn scroll_recipes(pointer: Vec2, left: bool) -> usize {
-    let limit = RECIPES.len().saturating_sub(VISIBLE_RECIPES);
+fn scroll_recipes(pointer: Vec2, left: bool, total: usize) -> usize {
+    let limit = total.saturating_sub(VISIBLE_RECIPES);
     let scroll_area = Rect::new(
         RECIPE_X,
         RECIPE_Y,
@@ -972,8 +1089,7 @@ fn scroll_recipes(pointer: Vec2, left: bool) -> usize {
     })
 }
 
-fn draw_scroll(c: Canvas, pointer: Vec2, offset: usize) {
-    let total = RECIPES.len();
+fn draw_scroll(c: Canvas, pointer: Vec2, offset: usize, total: usize) {
     let limit = total.saturating_sub(VISIBLE_RECIPES);
     if limit == 0 {
         return;

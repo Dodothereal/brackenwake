@@ -32,7 +32,7 @@ cargo run --release --locked -- --seed 67309 --save saves/river-study.json
 | Escape | Close Field Kit or release pointer |
 | Ctrl/Cmd-S, F2, F3 | Save, take a screenshot, toggle performance metrics |
 
-In Field Kit, Shift-click a recipe to craft the largest batch that fits. Left-drag a held stack across pockets to spread it evenly, or right-drag to put one in each. Double-click a stack to gather matching blocks into your hand. Hover a pocket and press 1–8 to swap it with a belt pocket.
+In Field Kit, press **/** to find recipes by name, result, or ingredient. Shift-click a recipe to craft the largest batch that fits. Left-drag a held stack across pockets to spread it evenly, or right-drag to put one in each. Double-click a stack to gather matching blocks into your hand. Hover a pocket and press 1–8 to swap it with a belt pocket.
 
 Collect a **log** in the Lowlands. In **Field Kit**, make a Waypost from the log, four boards, and two stones. Equip the Waypost and place it with right click. Aim at it and press **R**. Each arrival has a reciprocal marker near spawn. Your kit, condition, and terrain edits persist. The game saves periodically, on request, and when its window is closed.
 
