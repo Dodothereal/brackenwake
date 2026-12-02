@@ -984,8 +984,12 @@ impl Live {
                 color_u8!(247, 235, 206, 255),
             );
         }
-        if kit && let Some(message) = ui::field_kit(&mut self.game.inventory, atlas) {
-            self.notify(message, now);
+        if kit {
+            if let Some(message) = ui::field_kit(&mut self.game.inventory, atlas) {
+                self.notify(message, now);
+            }
+        } else {
+            ui::reset_field_kit_pointer();
         }
     }
 

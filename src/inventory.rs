@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const BELT: usize = 8;
 pub const SLOTS: usize = 32;
 const MAX_STACK: u16 = 64;
+const MAX_INVENTORY_ITEMS: u16 = MAX_STACK * SLOTS as u16;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stack {
@@ -16,6 +17,12 @@ pub struct Inventory {
     pub slots: [Option<Stack>; SLOTS],
     pub selected: usize,
     pub cursor: Option<Stack>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpreadMode {
+    Evenly,
+    OnePerPocket,
 }
 
 pub struct Recipe {
@@ -137,6 +144,48 @@ impl Inventory {
         click_stack(target, &mut self.cursor, split);
     }
 
+    /// Distribute held items across the compatible pockets in the order visited.
+    pub fn spread(&mut self, visited: &[usize], mode: SpreadMode) {
+        let Some(held) = self.cursor.filter(|&stack| valid_stack(stack)) else {
+            return;
+        };
+        let mut targets = [0; SLOTS];
+        let mut used = [false; SLOTS];
+        let mut count = 0;
+        for &index in visited {
+            if let Some(target) = self.slots.get(index)
+                && !used[index]
+                && target.is_none_or(|stack| stack.block == held.block && stack.count < MAX_STACK)
+            {
+                targets[count] = index;
+                used[index] = true;
+                count += 1;
+            }
+        }
+        let rounds = match mode {
+            SpreadMode::Evenly => held.count,
+            SpreadMode::OnePerPocket => 1,
+        };
+        let mut remaining = held.count;
+        for _ in 0..rounds {
+            let at_start = remaining;
+            for &index in &targets[..count] {
+                let quantity = self.slots[index].map_or(0, |stack| stack.count);
+                if quantity < MAX_STACK {
+                    self.slots[index] = stack_with_count(held.block, quantity + 1);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if remaining == 0 || remaining == at_start {
+                break;
+            }
+        }
+        self.cursor = stack_with_count(held.block, remaining);
+    }
+
     /// Move to the opposite section, keeping any remainder in its source slot.
     pub fn quick_move(&mut self, slot: usize) {
         let (belt, pack) = self.slots.split_at_mut(BELT);
@@ -152,23 +201,52 @@ impl Inventory {
 
     /// Craft one batch using the inventory slots for both ingredients and output.
     pub fn craft(&mut self, recipe: &Recipe) -> bool {
-        let Some(slots) = self.crafted_slots(recipe) else {
-            return false;
-        };
+        self.craft_quantity(recipe, 1).is_some()
+    }
+
+    /// Commit the whole request once both its ingredients and its output fit.
+    pub fn craft_quantity(&mut self, recipe: &Recipe, batches: u16) -> Option<u16> {
+        let (slots, output) = self.crafted_slots(recipe, batches)?;
         self.slots = slots;
-        true
+        Some(output)
+    }
+
+    /// Search largest first. Smaller requests can leave all ingredient slots occupied.
+    pub fn craft_maximum(&mut self, recipe: &Recipe) -> Option<u16> {
+        let mut upper = MAX_INVENTORY_ITEMS.checked_div(recipe.output.count)?;
+        for &(block, _) in recipe.inputs {
+            let needed = recipe
+                .inputs
+                .iter()
+                .filter(|(item, _)| *item == block)
+                .try_fold(0_u16, |total, &(_, count)| total.checked_add(count))?;
+            let available = self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|slot| slot.block == block)
+                .map(|slot| slot.count)
+                .sum::<u16>();
+            upper = upper.min(available.checked_div(needed)?);
+        }
+        for batches in (1..=upper).rev() {
+            if let Some(output) = self.craft_quantity(recipe, batches) {
+                return Some(output);
+            }
+        }
+        None
     }
 
     pub fn can_craft(&self, recipe: &Recipe) -> bool {
-        self.crafted_slots(recipe).is_some()
+        self.crafted_slots(recipe, 1).is_some()
     }
 
     pub fn can_pay(&self, cost: &[(Block, u16)]) -> bool {
-        self.spent_slots(cost).is_some()
+        self.spent_slots(cost, 1).is_some()
     }
 
     pub fn pay(&mut self, cost: &[(Block, u16)]) -> bool {
-        let Some(slots) = self.spent_slots(cost) else {
+        let Some(slots) = self.spent_slots(cost, 1) else {
             return false;
         };
         self.slots = slots;
@@ -186,15 +264,24 @@ impl Inventory {
                 .all(valid_stack)
     }
 
-    fn crafted_slots(&self, recipe: &Recipe) -> Option<[Option<Stack>; SLOTS]> {
-        let mut slots = self.spent_slots(recipe.inputs)?;
-        let Stack { block, count } = recipe.output;
-        (count > 0 && insert_into(&mut slots, block, count) == 0).then_some(slots)
+    fn crafted_slots(
+        &self,
+        recipe: &Recipe,
+        batches: u16,
+    ) -> Option<([Option<Stack>; SLOTS], u16)> {
+        let block = recipe.output.block;
+        let count = recipe.output.count.checked_mul(batches)?;
+        if count == 0 || count > MAX_INVENTORY_ITEMS {
+            return None;
+        }
+        let mut slots = self.spent_slots(recipe.inputs, batches)?;
+        (insert_into(&mut slots, block, count) == 0).then_some((slots, count))
     }
 
-    fn spent_slots(&self, cost: &[(Block, u16)]) -> Option<[Option<Stack>; SLOTS]> {
+    fn spent_slots(&self, cost: &[(Block, u16)], batches: u16) -> Option<[Option<Stack>; SLOTS]> {
         let mut slots = self.slots;
-        for &(block, mut count) in cost {
+        for &(block, per_batch) in cost {
+            let mut count = per_batch.checked_mul(batches)?;
             if matches!(block, Block::Air | Block::Anchor) || count == 0 {
                 return None;
             }
@@ -364,6 +451,64 @@ mod tests {
             u16::MAX - free_space
         );
         assert!(inventory.is_valid());
+    }
+
+    #[test]
+    fn drag_spread_respects_capacity_order_and_incompatible_slots() {
+        let mut inventory = empty();
+        inventory.cursor = stack(Block::Stone, 8);
+        inventory.slots[2] = stack(Block::Stone, MAX_STACK - 1);
+        inventory.slots[5] = stack(Block::Log, 5);
+        let drag = [7, 2, 7, 1, 5, usize::MAX];
+        inventory.spread(&drag, SpreadMode::Evenly);
+        assert_eq!(inventory.slots[7], stack(Block::Stone, 4));
+        assert_eq!(inventory.slots[2], stack(Block::Stone, MAX_STACK));
+        assert_eq!(inventory.slots[1], stack(Block::Stone, 3));
+        assert_eq!(inventory.slots[5], stack(Block::Log, 5));
+        assert_eq!(inventory.cursor, None);
+
+        inventory.cursor = stack(Block::Stone, 8);
+        inventory.spread(&drag, SpreadMode::OnePerPocket);
+        assert_eq!(inventory.slots[7], stack(Block::Stone, 5));
+        assert_eq!(inventory.slots[2], stack(Block::Stone, MAX_STACK));
+        assert_eq!(inventory.slots[1], stack(Block::Stone, 4));
+        assert_eq!(inventory.cursor, stack(Block::Stone, 6));
+    }
+
+    #[test]
+    fn largest_batch_can_free_a_slot_in_a_full_pack() {
+        let recipe = recipe_for(Block::Boards);
+        let mut inventory = empty();
+        inventory.slots.fill(stack(Block::Dirt, MAX_STACK));
+        inventory.slots[2] = stack(Block::Log, 2);
+        inventory.cursor = stack(Block::Log, 1);
+
+        assert!(!inventory.craft(recipe));
+        assert_eq!(inventory.craft_maximum(recipe), Some(8));
+        assert_eq!(inventory.slots[2], stack(Block::Boards, 8));
+        assert_eq!(inventory.cursor, stack(Block::Log, 1));
+    }
+
+    #[test]
+    fn requested_crafting_is_atomic_and_repeated_inputs_share_supply() {
+        let recipe = Recipe {
+            name: "test",
+            inputs: &[(Block::Stone, 1), (Block::Stone, 2)],
+            output: Stack {
+                block: Block::Slate,
+                count: 4,
+            },
+        };
+        let mut inventory = empty();
+        inventory.slots[0] = stack(Block::Stone, 8);
+        let before = inventory.slots;
+        assert!(inventory.craft_quantity(&recipe, 0).is_none());
+        assert!(inventory.craft_quantity(&recipe, 3).is_none());
+        assert!(inventory.craft_quantity(&recipe, u16::MAX).is_none());
+        assert_eq!(inventory.slots, before);
+        assert_eq!(inventory.craft_maximum(&recipe), Some(8));
+        assert_eq!(inventory.slots[0], stack(Block::Stone, 2));
+        assert_eq!(inventory.slots[1], stack(Block::Slate, 8));
     }
 
     #[test]

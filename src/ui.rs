@@ -4,7 +4,7 @@ use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::equipment::{Equipment, ToolKind};
-use crate::inventory::{BELT, Inventory, RECIPES, Recipe, SLOTS, Stack};
+use crate::inventory::{BELT, Inventory, RECIPES, Recipe, SLOTS, SpreadMode, Stack};
 use crate::world::{Block, Realm};
 
 const CYPRESS: Color = Color::new(0.054, 0.091, 0.079, 0.97);
@@ -495,9 +495,94 @@ const RECIPE_W: f32 = 376.0;
 const RECIPE_STEP: f32 = 60.0;
 const VISIBLE_RECIPES: usize = 6;
 
+#[derive(Clone, Copy)]
+enum CraftNotice {
+    Made(Block, u16),
+    Unavailable,
+}
+
+impl CraftNotice {
+    fn message(self) -> String {
+        match self {
+            Self::Made(block, quantity) => format!("Crafted {} x{quantity}", block.name()),
+            Self::Unavailable => "Recipe unavailable".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PocketDrag {
+    button: MouseButton,
+    pockets: [usize; SLOTS],
+    count: usize,
+}
+
+impl PocketDrag {
+    fn new(button: MouseButton, index: usize) -> Self {
+        let mut pockets = [0; SLOTS];
+        pockets[0] = index;
+        Self {
+            button,
+            pockets,
+            count: 1,
+        }
+    }
+
+    fn visits(&self) -> &[usize] {
+        &self.pockets[..self.count]
+    }
+
+    fn visit(&mut self, index: usize) {
+        if !self.visits().contains(&index) {
+            self.pockets[self.count] = index;
+            self.count += 1;
+        }
+    }
+
+    fn place(self, inventory: &mut Inventory, current: Option<usize>) {
+        let single = self.button == MouseButton::Right;
+        if self.count > 1 {
+            let mode = if single {
+                SpreadMode::OnePerPocket
+            } else {
+                SpreadMode::Evenly
+            };
+            inventory.spread(self.visits(), mode);
+        } else if current == Some(self.pockets[0]) {
+            inventory.click(self.pockets[0], single);
+        }
+    }
+}
+
 thread_local! {
+    static POCKET_DRAG: Cell<Option<PocketDrag>> = const { Cell::new(None) };
     static RECIPE_SCROLL: Cell<usize> = const { Cell::new(0) };
-    static CRAFT_NOTICE: Cell<Option<(&'static str, f64)>> = const { Cell::new(None) };
+    static CRAFT_NOTICE: Cell<Option<(CraftNotice, f64)>> = const { Cell::new(None) };
+}
+
+pub fn reset_field_kit_pointer() {
+    POCKET_DRAG.set(None);
+}
+
+fn update_pocket_drag(inventory: &mut Inventory, hovered: Option<usize>) -> bool {
+    let Some(mut gesture) = POCKET_DRAG.get() else {
+        return false;
+    };
+    if is_mouse_button_released(gesture.button) {
+        if let Some(index) = hovered {
+            gesture.visit(index);
+        }
+        gesture.place(inventory, hovered);
+        POCKET_DRAG.set(None);
+    } else if is_mouse_button_down(gesture.button) {
+        if let Some(index) = hovered {
+            gesture.visit(index);
+            POCKET_DRAG.set(Some(gesture));
+        }
+    } else {
+        POCKET_DRAG.set(None);
+    }
+    true
 }
 
 fn slot_rect(index: usize) -> Rect {
@@ -523,7 +608,7 @@ fn scroll_button(down: bool) -> Rect {
     Rect::new(955.0, if down { 456.0 } else { RECIPE_Y }, 19.0, 25.0)
 }
 
-pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<&'static str> {
+pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
     prepare_text();
     let viewport = vec2(screen_width(), screen_height());
     let content = vec2(KIT_W, KIT_H);
@@ -554,20 +639,34 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<&'static st
         .find(|(row, _)| recipe_rect(*row).contains(pointer));
 
     let mut feedback = None;
-    if let Some(index) = hovered_slot {
-        if (left || right) && shift {
-            inventory.quick_move(index);
-        } else if left || right {
-            inventory.click(index, right && !left);
+    if !update_pocket_drag(inventory, hovered_slot) {
+        if let Some(index) = hovered_slot {
+            if (left || right) && shift {
+                inventory.quick_move(index);
+            } else if left || right {
+                let button = if left {
+                    MouseButton::Left
+                } else {
+                    MouseButton::Right
+                };
+                if inventory.cursor.is_some() && is_mouse_button_down(button) {
+                    POCKET_DRAG.set(Some(PocketDrag::new(button, index)));
+                } else {
+                    inventory.click(index, button == MouseButton::Right);
+                }
+            }
+        } else if let Some((_, recipe)) = hovered_recipe.filter(|_| left) {
+            let count = if shift {
+                inventory.craft_maximum(recipe)
+            } else {
+                inventory.craft_quantity(recipe, 1)
+            };
+            let notice = count.map_or(CraftNotice::Unavailable, |count| {
+                CraftNotice::Made(recipe.output.block, count)
+            });
+            CRAFT_NOTICE.set(Some((notice, get_time() + 1.8)));
+            feedback = Some(notice.message());
         }
-    } else if let Some((_, recipe)) = hovered_recipe.filter(|_| left) {
-        let notice = if inventory.craft(recipe) {
-            "Crafted in Field Kit"
-        } else {
-            "Recipe unavailable"
-        };
-        CRAFT_NOTICE.set(Some((notice, get_time() + 1.8)));
-        feedback = Some(notice);
     }
 
     draw_rectangle(
@@ -582,7 +681,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<&'static st
         let alpha = ((expires - get_time()) * 4.0).clamp(0.0, 1.0) as f32;
         c.diamond(649.0, 39.0, 3.0, Color { a: alpha, ..TEAL });
         c.text(
-            notice,
+            &notice.message(),
             661.0,
             44.0,
             15,
@@ -592,6 +691,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<&'static st
             },
         );
     }
+    let gesture = POCKET_DRAG.get();
     for index in 0..SLOTS {
         draw_slot(
             c,
@@ -600,7 +700,8 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<&'static st
             inventory.slots[index],
             (index < BELT).then_some(index + 1),
             index == inventory.selected,
-            hovered_slot == Some(index),
+            hovered_slot == Some(index)
+                || gesture.is_some_and(|drag| drag.visits().contains(&index)),
         );
     }
     draw_kit_details(c, atlas, inventory, hovered_slot);
@@ -665,19 +766,16 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory) {
         MUTED,
     );
     c.text("CRAFTING", RECIPE_X, 104.0, 18, AMBER);
-    c.right(
-        &format!("{:02} RECIPES", RECIPES.len()),
-        973.0,
-        104.0,
-        14,
-        MUTED,
-    );
+    c.right("SHIFT+CLICK TO BATCH", 973.0, 104.0, 14, MUTED);
 
     c.rect(Rect::new(9.0, 495.0, 982.0, 44.0), WELL);
     c.line(9.0, 495.0, 991.0, 495.0, BRASS);
     let next = shortcut(c, 27.0, 507.0, "LMB", "Pick up / Place");
     let next = shortcut(c, next + 25.0, 507.0, "RMB", "Split / Place one");
-    shortcut(c, next + 25.0, 507.0, "Shift+Click", "Belt / Pack transfer");
+    let next = shortcut(c, next + 25.0, 507.0, "Shift+Click", "Belt / Pack transfer");
+    if inventory.cursor.is_some() {
+        shortcut(c, next + 22.0, 507.0, "Drag", "Spread");
+    }
     if RECIPES.len() > VISIBLE_RECIPES {
         shortcut(c, 850.0, 507.0, "Wheel", "Recipes");
     }
