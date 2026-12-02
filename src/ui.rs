@@ -3,6 +3,7 @@ use std::cell::Cell;
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
+use crate::equipment::{Equipment, ToolKind};
 use crate::inventory::{BELT, Inventory, RECIPES, Recipe, SLOTS, Stack};
 use crate::world::{Block, Realm};
 
@@ -29,6 +30,7 @@ pub struct Hud<'a> {
     pub fps: Option<i32>,
     pub health: f32,
     pub breath: f32,
+    pub equipment: Option<(ToolKind, u16)>,
 }
 
 // Draw and hit-test in the same logical coordinates at every window size.
@@ -287,6 +289,19 @@ pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
         draw_vital(meters, readout_width, 35.0, "BREATH", a.breath, TEAL);
     }
 
+    if let Some((kind, durability)) = a.equipment {
+        let tool = meters.sub(0.0, if a.breath < 0.995 { 57.0 } else { 37.0 });
+        tool.plate(Rect::new(0.0, 0.0, readout_width, 29.0));
+        tool.fit(kind.name(), 10.0, 19.0, 14, readout_width - 64.0, PARCHMENT);
+        tool.right(
+            &format!("{durability}/{}", kind.maximum()),
+            readout_width - 9.0,
+            19.0,
+            13,
+            TEAL,
+        );
+    }
+
     let belt_width = 568.0;
     let belt_x = (screen.x - belt_width) * 0.5;
     let belt_y = screen.y - 135.0;
@@ -360,7 +375,7 @@ fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas) {
     }
     shortcut(c, 14.0, 86.0, "E", "Field Kit");
     shortcut(c, 151.0, 86.0, "1-8", "Equip");
-    shortcut(c, 287.0, 86.0, "LMB", "Mine");
+    shortcut(c, 287.0, 86.0, "Hold LMB", "Gather");
     shortcut(c, 424.0, 86.0, "RMB", "Build");
 }
 
@@ -382,17 +397,28 @@ fn draw_reticle(c: Canvas, target: Option<Block>) {
     }
     c.diamond(0.0, 0.0, 1.5, ink);
     if let Some(block) = target {
-        let waypost = block.is_waypost();
+        let action = if block.is_waypost() {
+            Some("[R] Travel")
+        } else if matches!(block, Block::Cache | Block::Trestle) {
+            Some("[T] Inspect")
+        } else {
+            None
+        };
         let name = block.name();
-        let width = (text_width(name, 15) + 28.0).max(if waypost { 102.0 } else { 62.0 });
+        let width = (text_width(name, 15) + 28.0).max(if action.is_some() { 112.0 } else { 62.0 });
         c.rect(
-            Rect::new(-width * 0.5, 23.0, width, if waypost { 46.0 } else { 25.0 }),
+            Rect::new(
+                -width * 0.5,
+                23.0,
+                width,
+                if action.is_some() { 46.0 } else { 25.0 },
+            ),
             CYPRESS,
         );
         c.line(-6.0, 23.0, 6.0, 23.0, ink);
         c.center(name, 0.0, 41.0, 15, PARCHMENT);
-        if waypost {
-            c.center("[R] Travel", 0.0, 60.0, 13, TEAL);
+        if let Some(action) = action {
+            c.center(action, 0.0, 60.0, 13, TEAL);
         }
     }
 }
@@ -819,4 +845,138 @@ fn draw_recipe_tip(c: Canvas, pointer: Vec2, viewport: Rect, recipe: &Recipe) {
         tip.fit(block.name(), 12.0, y, 15, 151.0, PARCHMENT);
         tip.right(&format!("x{count}"), width - 12.0, y, 14, MUTED);
     }
+}
+
+pub fn forge(equipment: &Equipment, inventory: &Inventory, atlas: &Atlas) -> Option<ToolKind> {
+    prepare_text();
+    let viewport = vec2(screen_width(), screen_height());
+    let extent = vec2(716.0, 358.0);
+    let scale = ((viewport.x - 26.0) / extent.x)
+        .min((viewport.y - 26.0) / extent.y)
+        .clamp(0.05, 1.0);
+    let c = Canvas {
+        origin: (viewport - extent * scale) * 0.5,
+        scale,
+    };
+    draw_rectangle(0.0, 0.0, viewport.x, viewport.y, color_u8!(4, 12, 9, 183));
+    c.plate(Rect::new(0.0, 0.0, extent.x, extent.y));
+    c.text("Outpost Trestle", 23.0, 47.0, 29, PARCHMENT);
+    shortcut(c, 575.0, 24.0, "T / E", "Close");
+    c.line(20.0, 66.0, 696.0, 66.0, RULE);
+
+    let (active, has_tool) = equipment.installed().map_or_else(
+        || ("Tool belt is empty".to_owned(), false),
+        |(kind, life)| {
+            (
+                format!("{}  /  {} of {} uses", kind.name(), life, kind.maximum()),
+                true,
+            )
+        },
+    );
+    c.text(&active, 23.0, 92.0, 17, MUTED);
+    let mouse = (Vec2::from(mouse_position()) - c.origin) / c.scale;
+    let mut choice = None;
+    for (i, kind) in ToolKind::ALL.into_iter().enumerate() {
+        let x = 22.0 + i as f32 * 343.0;
+        let section = c.sub(x, 109.0);
+        let installed = equipment
+            .installed()
+            .is_some_and(|(active, _)| active == kind);
+        let can_build =
+            equipment.installed() != Some((kind, kind.maximum())) && inventory.can_pay(kind.cost());
+        section.rect(Rect::new(0.0, 0.0, 329.0, 203.0), SPRUCE);
+        section.outline(
+            Rect::new(0.0, 0.0, 329.0, 203.0),
+            if installed { TEAL } else { BRASS },
+        );
+        section.rect(Rect::new(13.0, 13.0, 66.0, 66.0), WELL);
+        tool_shape(kind, section.point(46.0, 47.0), 64.0 * c.scale, 0.0);
+        section.text(kind.name(), 92.0, 36.0, 21, PARCHMENT);
+        section.text(
+            match kind {
+                ToolKind::FieldAdze => "Timber and brush",
+                ToolKind::RiftPick => "Stone and crystal",
+            },
+            93.0,
+            60.0,
+            15,
+            TEAL,
+        );
+        section.line(13.0, 89.0, 316.0, 89.0, RULE);
+        for (index, &(block, count)) in kind.cost().iter().enumerate() {
+            let item_x = 28.0 + index as f32 * 100.0;
+            section.icon(atlas, block, item_x, 117.0, 24.0);
+            section.text(
+                &format!("{count} {}", block.name()),
+                item_x + 16.0,
+                122.0,
+                14,
+                MUTED,
+            );
+        }
+        let button = Rect::new(13.0, 153.0, 303.0, 34.0);
+        let over = button.contains(mouse - vec2(x, 109.0));
+        let button_ink = if can_build { TEAL } else { MUTED };
+        section.rect(button, if over && can_build { EQUIPPED } else { WELL });
+        section.outline(button, if can_build { TEAL } else { RULE });
+        let caption = if can_build {
+            if installed {
+                "Refit tool"
+            } else if has_tool {
+                "Replace installed tool"
+            } else {
+                "Fit tool"
+            }
+        } else if equipment.installed() == Some((kind, kind.maximum())) {
+            "Fitted at full condition"
+        } else {
+            "Materials needed"
+        };
+        section.center(caption, 164.5, 176.0, 16, button_ink);
+        if can_build && over && is_mouse_button_pressed(MouseButton::Left) {
+            choice = Some(kind);
+        }
+    }
+    shortcut(
+        c,
+        23.0,
+        324.0,
+        "Q",
+        "Stow or draw the fitted tool while exploring",
+    );
+    choice
+}
+
+pub fn tool_shape(kind: ToolKind, center: Vec2, size: f32, radians: f32) {
+    let pose = Mat2::from_angle(radians);
+    let p = |x, y| center + pose * vec2(x, y) * size;
+    let oak = color_u8!(172, 111, 63, 255);
+    let grip = color_u8!(77, 67, 45, 255);
+    let silver = color_u8!(139, 165, 165, 255);
+    let dark = color_u8!(44, 64, 71, 255);
+    let binding = color_u8!(224, 172, 97, 255);
+    let a = p(-0.2, 0.35);
+    let b = p(0.07, -0.22);
+    draw_line(a.x, a.y, b.x, b.y, size * 0.10, oak);
+    let g = p(-0.11, 0.16);
+    draw_line(a.x, a.y, g.x, g.y, size * 0.10, grip);
+    draw_line(g.x, g.y, a.x, a.y, size * 0.035, binding);
+    let steel = |a: (f32, f32), b: (f32, f32), d: (f32, f32), ink| {
+        draw_triangle(p(a.0, a.1), p(b.0, b.1), p(d.0, d.1), ink)
+    };
+    match kind {
+        ToolKind::FieldAdze => {
+            steel((-0.15, -0.25), (0.25, -0.31), (0.34, -0.14), silver);
+            steel((-0.15, -0.25), (0.34, -0.14), (0.11, -0.09), dark);
+            steel((0.07, -0.16), (0.34, -0.14), (0.31, -0.084), silver);
+        }
+        ToolKind::RiftPick => {
+            steel((-0.36, -0.015), (-0.09, -0.28), (0.14, -0.29), silver);
+            steel((-0.36, -0.015), (0.14, -0.29), (0.095, -0.14), dark);
+            steel((0.06, -0.24), (0.25, -0.23), (0.37, 0.04), silver);
+            steel((0.06, -0.24), (0.37, 0.04), (0.23, -0.075), dark);
+        }
+    }
+    let h = p(0.02, -0.13);
+    draw_circle(h.x, h.y, size * 0.028, binding);
 }

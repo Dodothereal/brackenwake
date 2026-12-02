@@ -1,10 +1,14 @@
 mod art;
+mod cache_ui;
+mod close_save;
+mod equipment;
 mod fauna;
 mod inventory;
 mod player;
 mod render;
 mod review;
 mod session;
+mod storage;
 mod ui;
 mod vitals;
 mod world;
@@ -16,6 +20,7 @@ use macroquad::Window;
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
+use crate::equipment::Mining;
 use crate::fauna::Fauna;
 use crate::inventory::BELT;
 use crate::player::{Hit, Movement, raycast};
@@ -23,7 +28,7 @@ use crate::render::Renderer;
 use crate::session::{DEFAULT_SEED, Expedition};
 use crate::ui::Hud;
 use crate::vitals::{Exposure, VitalEvent};
-use crate::world::{Block, Realm};
+use crate::world::{Block, Pos, Realm};
 
 const SIM_STEP: f32 = 1.0 / 120.0;
 const REACH: f32 = 6.0;
@@ -43,6 +48,13 @@ struct Options {
     capture: Option<PathBuf>,
     encoder: Option<PathBuf>,
     benchmark: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    FieldKit,
+    Cache(Pos),
+    Trestle(Pos),
 }
 
 fn options() -> Result<Option<Options>, String> {
@@ -180,16 +192,32 @@ async fn run(game: Expedition, settings: Options) {
     let mut accumulator = 0.0;
     let mut autosave = 45.0;
     let mut focused = false;
-    let mut kit = false;
+    let mut panel = None;
     let mut metrics = false;
     let mut pending_jump = false;
     let mut last_capture = false;
+    let mut close_pending = false;
 
     loop {
-        if is_quit_requested() {
-            save(&state.game, &path);
+        if is_quit_requested() && !close_pending {
             release_mouse();
-            return;
+            if save(&state.game, &path) {
+                return;
+            }
+            close_pending = true;
+            focused = false;
+            pending_jump = false;
+        }
+        if close_pending {
+            state.draw(&atlas, elapsed, false, false, false);
+            match close_save::dialog() {
+                close_save::Action::Retry if save(&state.game, &path) => return,
+                close_save::Action::Continue => close_pending = false,
+                close_save::Action::Discard => return,
+                close_save::Action::Wait | close_save::Action::Retry => {}
+            }
+            next_frame().await;
+            continue;
         }
 
         let delta = get_frame_time().clamp(0.0, 0.1);
@@ -208,21 +236,30 @@ async fn run(game: Expedition, settings: Options) {
         let mut just_focused = false;
         if is_key_pressed(KeyCode::Escape) {
             release_mouse();
-            if kit {
-                kit = false;
-            }
+            panel = None;
             focused = false;
             pending_jump = false;
-        } else if is_key_pressed(KeyCode::E) {
-            kit = !kit;
-            focused = !kit;
-            if kit {
-                release_mouse();
-            } else {
+        } else if is_key_pressed(KeyCode::E) || (panel.is_some() && is_key_pressed(KeyCode::T)) {
+            if panel.take().is_some() {
+                focused = true;
                 grab_mouse();
                 just_focused = true;
+            } else {
+                panel = Some(Panel::FieldKit);
+                focused = false;
+                pending_jump = false;
+                release_mouse();
             }
-        } else if !kit && !focused && click {
+        } else if focused && is_key_pressed(KeyCode::T) {
+            panel = state.inspect();
+            if panel.is_some() {
+                focused = false;
+                pending_jump = false;
+                release_mouse();
+            } else {
+                state.notify("Aim at a cache or trestle to inspect", elapsed);
+            }
+        } else if panel.is_none() && !focused && click {
             focused = true;
             just_focused = true;
             grab_mouse();
@@ -240,6 +277,15 @@ async fn run(game: Expedition, settings: Options) {
                 state.game.player.flying = flying;
                 state.game.player.velocity = Vec3::ZERO;
                 state.notify(if flying { "Survey flight" } else { "On foot" }, elapsed);
+            }
+            if is_key_pressed(KeyCode::Q) {
+                state.game.equipment.toggle();
+                let label = state
+                    .game
+                    .equipment
+                    .equipped()
+                    .map_or("Bare hands", |(kind, _)| kind.name());
+                state.notify(label, elapsed);
             }
             select_belt(&mut state.game);
         }
@@ -271,8 +317,10 @@ async fn run(game: Expedition, settings: Options) {
         }
 
         if focused && !just_focused {
-            if click {
-                state.interact(false, elapsed);
+            if is_mouse_button_down(MouseButton::Left) {
+                state.work(delta, elapsed);
+            } else {
+                state.mining.reset();
             }
             if is_mouse_button_pressed(MouseButton::Right) {
                 state.interact(true, elapsed);
@@ -282,7 +330,23 @@ async fn run(game: Expedition, settings: Options) {
             }
         }
 
-        state.draw(&atlas, elapsed, focused, metrics, kit);
+        if !focused {
+            state.mining.reset();
+        }
+        if panel.is_some_and(|panel| !state.panel_in_range(panel)) {
+            panel = None;
+            state.notify("Outpost fixture is out of reach", elapsed);
+        }
+        state.draw(
+            &atlas,
+            elapsed,
+            focused,
+            metrics,
+            panel == Some(Panel::FieldKit),
+        );
+        if let Some(panel) = panel {
+            state.draw_fixture(&atlas, panel, elapsed);
+        }
         if is_key_pressed(KeyCode::F2) {
             let path = Path::new("captures");
             match fs::create_dir_all(path) {
@@ -376,6 +440,7 @@ struct Live {
     chips: Vec<Chip>,
     fauna: Fauna,
     hurt: f32,
+    mining: Mining,
 }
 
 impl Live {
@@ -390,6 +455,7 @@ impl Live {
             chips: Vec::new(),
             fauna: Fauna::new(),
             hurt: 0.0,
+            mining: Mining::default(),
         }
     }
 
@@ -478,6 +544,57 @@ impl Live {
         })
     }
 
+    fn work(&mut self, dt: f32, time: f32) -> Option<Block> {
+        let Some(hit) = self.hit() else {
+            self.mining.reset();
+            return None;
+        };
+        let block = self.game.terrain.sample(hit.block);
+        let required = self.game.equipment.seconds_to_collect(block);
+        self.mining
+            .advance(hit.block, block, dt, required)
+            .then(|| self.interact(false, time))
+            .flatten()
+    }
+
+    fn inspect(&self) -> Option<Panel> {
+        let hit = self.hit()?;
+        match self.game.terrain.sample(hit.block) {
+            Block::Cache => Some(Panel::Cache(hit.block)),
+            Block::Trestle => Some(Panel::Trestle(hit.block)),
+            _ => None,
+        }
+    }
+
+    fn panel_in_range(&self, panel: Panel) -> bool {
+        let (pos, expected) = match panel {
+            Panel::FieldKit => return true,
+            Panel::Cache(pos) => (pos, Block::Cache),
+            Panel::Trestle(pos) => (pos, Block::Trestle),
+        };
+        let center = Vec3::from_array(pos.map(|v| v as f32 + 0.5));
+        center.distance_squared(self.game.player.eye()) <= (REACH + 0.6).powi(2)
+            && self.game.terrain.sample(pos) == expected
+    }
+
+    fn draw_fixture(&mut self, atlas: &Atlas, panel: Panel, time: f32) {
+        match panel {
+            Panel::FieldKit => {}
+            Panel::Cache(pos) => {
+                if let Some((cache, kit)) = self.game.cache_inventory(pos) {
+                    cache_ui::draw(kit, cache, atlas);
+                }
+            }
+            Panel::Trestle(_) => {
+                if let Some(tool) = ui::forge(&self.game.equipment, &self.game.inventory, atlas)
+                    && self.game.forge(tool)
+                {
+                    self.notify(format!("Fitted {}", tool.name()), time);
+                }
+            }
+        }
+    }
+
     fn interact(&mut self, build: bool, time: f32) -> Option<Block> {
         let hit = self.hit()?;
         self.swing = 1.0;
@@ -490,14 +607,17 @@ impl Live {
                 let pos = if build { hit.adjacent } else { hit.block };
                 self.renderer.invalidate(pos);
                 self.spray(Vec3::from_array(pos.map(|v| v as f32)) + 0.5, build);
-                self.notify(
-                    if build {
-                        format!("Placed {}", block.name())
-                    } else {
-                        format!("Collected {}", block.name())
-                    },
-                    time,
-                );
+                let broken = if build {
+                    None
+                } else {
+                    self.game.equipment.spend_use(block)
+                };
+                let notice = match broken {
+                    Some(tool) => format!("Collected {} / {} wore out", block.name(), tool.name()),
+                    None if build => format!("Placed {}", block.name()),
+                    None => format!("Collected {}", block.name()),
+                };
+                self.notify(notice, time);
                 Some(block)
             }
             Err(message) => {
@@ -551,6 +671,7 @@ impl Live {
         self.renderer.clear();
         self.chips.clear();
         self.fauna.clear();
+        self.mining.reset();
         self.travel_flash = 1.0;
         self.notify(format!("Reached {}", realm.name()), time);
     }
@@ -625,11 +746,24 @@ impl Live {
                 fps: metrics.then(get_fps),
                 health: self.game.vitals.health(),
                 breath: self.game.vitals.breath(),
+                equipment: self.game.equipment.equipped(),
             },
             &self.game.inventory,
             atlas,
         );
 
+        let worked = self.mining.fraction();
+        if focus && worked > 0.0 {
+            let at = vec2(screen_width() * 0.5 - 36.0, screen_height() * 0.5 + 74.0);
+            draw_rectangle(at.x - 1.0, at.y, 74.0, 5.0, color_u8!(21, 33, 25, 255));
+            draw_rectangle(
+                at.x,
+                at.y + 1.0,
+                72.0 * worked,
+                3.0,
+                color_u8!(232, 173, 103, 255),
+            );
+        }
         if metrics && !kit {
             let text = format!(
                 "{} regions / {} resident",
@@ -656,11 +790,23 @@ impl Live {
     }
 
     fn hand(&self, atlas: &Atlas, bob: f32) {
-        let Some(stack) = self.game.inventory.selected() else {
+        let selected = self.game.inventory.selected();
+        let working = self.mining.fraction() > 0.0;
+        let tool = self
+            .game
+            .equipment
+            .equipped()
+            .filter(|_| working || selected.is_none());
+        if selected.is_none() && tool.is_none() {
             return;
-        };
+        }
         let unit = (screen_height() / 720.0).min(1.3);
-        let swing = (self.swing * std::f32::consts::PI).sin();
+        let swing = (self.swing * std::f32::consts::PI).sin()
+            + if self.mining.fraction() > 0.0 {
+                0.34 + 0.2 * (self.mining.fraction() * 19.0).sin()
+            } else {
+                0.0
+            };
         let shoulder = vec2(screen_width() * 0.86, screen_height() - 13.0 * unit);
         let grip = shoulder + vec2(-26.0 - 92.0 * swing, -127.0 - 89.0 * swing + bob * 75.0) * unit;
         let end = shoulder + vec2(41.0, 4.0) * unit;
@@ -685,7 +831,11 @@ impl Live {
             4.0 * unit,
             color_u8!(193, 148, 87, 255),
         );
-        held_block(atlas, stack.block, grip, unit, swing);
+        if let Some((tool, _)) = tool {
+            ui::tool_shape(tool, grip, unit * 74.0, -swing * 0.61);
+        } else if let Some(stack) = selected {
+            held_block(atlas, stack.block, grip, unit, swing);
+        }
     }
 }
 

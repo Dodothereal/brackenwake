@@ -6,19 +6,28 @@ use std::path::Path;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::equipment::{Equipment, ToolKind};
 use crate::inventory::Inventory;
 use crate::player::{Hit, Player, raycast};
+use crate::storage::Cache;
 use crate::vitals::Vitals;
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Edit {
     realm: Realm,
     pos: Pos,
     block: Block,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCache {
+    realm: Realm,
+    pos: Pos,
+    cache: Cache,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +44,10 @@ struct Save {
     #[serde(default)]
     vitals: Vitals,
     edits: Vec<Edit>,
+    #[serde(default)]
+    equipment: Equipment,
+    #[serde(default)]
+    caches: Vec<StoredCache>,
 }
 
 pub struct Terrain {
@@ -117,6 +130,8 @@ pub struct Expedition {
     pub player: Player,
     pub inventory: Inventory,
     pub vitals: Vitals,
+    pub equipment: Equipment,
+    caches: HashMap<(Realm, Pos), Cache>,
 }
 
 impl Expedition {
@@ -128,6 +143,8 @@ impl Expedition {
             player,
             inventory: Inventory::starter(),
             vitals: Vitals::default(),
+            equipment: Equipment::default(),
+            caches: HashMap::new(),
         }
     }
 
@@ -175,9 +192,19 @@ impl Expedition {
         if block == Block::Anchor {
             return Err("Camp Wayposts are fixed in the terrain");
         }
+        let cache_key = (self.terrain.realm, hit.block);
+        if block == Block::Cache
+            && self
+                .caches
+                .get(&cache_key)
+                .is_some_and(|cache| !cache.is_empty())
+        {
+            return Err("Empty the supply cache before dismantling it");
+        }
         if self.inventory.insert(block, 1) != 0 {
             return Err("Field kit is full");
         }
+        self.caches.remove(&cache_key);
         self.terrain.set(hit.block, Block::Air);
         Ok(block)
     }
@@ -196,6 +223,39 @@ impl Expedition {
             .ok_or("Belt pocket is empty")?;
         self.terrain.set(pos, block);
         Ok(block)
+    }
+
+    pub fn cache_inventory(&mut self, pos: Pos) -> Option<(&mut Cache, &mut Inventory)> {
+        if self.terrain.sample(pos) != Block::Cache {
+            return None;
+        }
+        let cache = self.caches.entry((self.terrain.realm, pos)).or_default();
+        Some((cache, &mut self.inventory))
+    }
+
+    pub fn forge(&mut self, kind: ToolKind) -> bool {
+        if self.equipment.installed() == Some((kind, kind.maximum()))
+            || !self.inventory.pay(kind.cost())
+        {
+            return false;
+        }
+        self.equipment.equip(kind);
+        true
+    }
+
+    fn stored_caches(&self) -> Vec<StoredCache> {
+        let mut caches: Vec<_> = self
+            .caches
+            .iter()
+            .filter(|(_, cache)| !cache.is_empty())
+            .map(|(&(realm, pos), cache)| StoredCache {
+                realm,
+                pos,
+                cache: cache.clone(),
+            })
+            .collect();
+        caches.sort_by_key(|cache| (cache.realm as u8, cache.pos));
+        caches
     }
 
     pub fn lock(path: &Path) -> Result<File, Box<dyn std::error::Error>> {
@@ -223,6 +283,7 @@ impl Expedition {
         }
         if !save.inventory.is_valid()
             || !save.vitals.valid()
+            || !save.equipment.valid()
             || save
                 .location
                 .iter()
@@ -252,6 +313,22 @@ impl Expedition {
                 return Err("the expedition contains duplicate terrain edits".into());
             }
         }
+        let mut caches = HashMap::new();
+        for entry in save.caches {
+            let at = (entry.realm, world::region_at(entry.pos));
+            if !entry.cache.valid()
+                || terrain
+                    .edits
+                    .get(&at)
+                    .and_then(|region| region.get(&entry.pos))
+                    != Some(&Block::Cache)
+                || caches
+                    .insert((entry.realm, entry.pos), entry.cache)
+                    .is_some()
+            {
+                return Err("the expedition contains invalid supply cache data".into());
+            }
+        }
         let mut player = Player::new(Vec3::from_array(save.location));
         player.yaw = save.yaw;
         player.pitch = save.pitch;
@@ -261,6 +338,8 @@ impl Expedition {
             player,
             inventory: save.inventory,
             vitals: save.vitals,
+            equipment: save.equipment,
+            caches,
         })
     }
 
@@ -284,6 +363,8 @@ impl Expedition {
                     inventory: self.inventory.clone(),
                     vitals: self.vitals.clone(),
                     edits: self.terrain.edits(),
+                    equipment: self.equipment.clone(),
+                    caches: self.stored_caches(),
                 },
             )?;
             writer.flush()?;
@@ -404,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_snapshot_loads_with_full_vitals_and_saves_as_v2() {
+    fn legacy_snapshot_loads_with_full_vitals_and_saves_in_current_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.json");
         let game = Expedition::new(DEFAULT_SEED);
@@ -412,7 +493,9 @@ mod tests {
         let mut data: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         data["schema"] = 1.into();
-        data.as_object_mut().unwrap().remove("vitals");
+        for field in ["vitals", "equipment", "caches"] {
+            data.as_object_mut().unwrap().remove(field);
+        }
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
 
         let loaded = Expedition::load(&path).unwrap();
@@ -421,7 +504,7 @@ mod tests {
         assert_eq!(loaded.player.position, game.player.position);
         loaded.save(&path).unwrap();
         let latest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(latest["schema"], 2);
+        assert_eq!(latest["schema"], SCHEMA);
     }
 
     #[test]
@@ -454,5 +537,39 @@ mod tests {
             .filter(|edit| edit.realm == Realm::Cinderdeep && edit.block == Block::Anchor)
             .count();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn loaded_caches_preserve_realm_and_protect_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cache.json");
+        let p = [-16, 20, -1];
+        let mut game = Expedition::new(DEFAULT_SEED);
+        game.terrain.set(p, Block::Cache);
+        let (cache, kit) = game.cache_inventory(p).unwrap();
+        cache.store_from_kit(kit, 0);
+        let hit = Hit {
+            block: p,
+            adjacent: p,
+            distance: 1.0,
+        };
+        assert_eq!(
+            game.mine(hit),
+            Err("Empty the supply cache before dismantling it")
+        );
+        game.travel(Realm::Cinderdeep);
+        game.terrain.set(p, Block::Cache);
+        let (cache, kit) = game.cache_inventory(p).unwrap();
+        cache.store_from_kit(kit, 2);
+        game.save(&file).unwrap();
+
+        let mut restored = Expedition::load(&file).unwrap();
+        let (cache, kit) = restored.cache_inventory(p).unwrap();
+        assert_eq!(cache.slots[0].unwrap().block, Block::Lamp);
+        cache.take_to_kit(kit, 0);
+        assert_eq!(restored.mine(hit), Ok(Block::Cache));
+        restored.travel(Realm::Lowlands);
+        let (cache, _) = restored.cache_inventory(p).unwrap();
+        assert_eq!(cache.slots[0].unwrap().block, Block::Boards);
     }
 }

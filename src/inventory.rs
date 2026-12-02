@@ -65,6 +65,22 @@ pub const RECIPES: &[Recipe] = &[
             count: 1,
         },
     },
+    Recipe {
+        name: "Build a trestle",
+        inputs: &[(Block::Boards, 6), (Block::Stone, 2)],
+        output: Stack {
+            block: Block::Trestle,
+            count: 1,
+        },
+    },
+    Recipe {
+        name: "Join a supply cache",
+        inputs: &[(Block::Boards, 5), (Block::Stone, 2)],
+        output: Stack {
+            block: Block::Cache,
+            count: 1,
+        },
+    },
 ];
 
 impl Inventory {
@@ -102,31 +118,20 @@ impl Inventory {
             return;
         };
 
-        match (self.cursor, *target) {
-            (None, Some(stack)) if split => {
-                let taken = stack.count.div_ceil(2);
-                self.cursor = stack_with_count(stack.block, taken);
-                *target = stack_with_count(stack.block, stack.count - taken);
-            }
-            (Some(held), placed) if placed.is_none_or(|stack| stack.block == held.block) => {
-                let amount = if split { held.count.min(1) } else { held.count };
-                let remaining = insert_into(std::slice::from_mut(target), held.block, amount);
-                self.cursor = stack_with_count(held.block, held.count - (amount - remaining));
-            }
-            _ if !split => std::mem::swap(&mut self.cursor, target),
-            _ => {}
-        }
+        click_stack(target, &mut self.cursor, split);
     }
 
     /// Move to the opposite section, keeping any remainder in its source slot.
     pub fn quick_move(&mut self, slot: usize) {
-        let Some(stack) = self.slots.get(slot).copied().flatten() else {
-            return;
-        };
         let (belt, pack) = self.slots.split_at_mut(BELT);
-        let destination = if slot < BELT { pack } else { belt };
-        let remaining = insert_into(destination, stack.block, stack.count);
-        self.slots[slot] = stack_with_count(stack.block, remaining);
+        let (section, destination, index) = if slot < BELT {
+            (belt, pack, slot)
+        } else {
+            (pack, belt, slot - BELT)
+        };
+        if let Some(source) = section.get_mut(index) {
+            move_stack(source, destination);
+        }
     }
 
     /// Craft one batch using the inventory slots for both ingredients and output.
@@ -142,6 +147,18 @@ impl Inventory {
         self.crafted_slots(recipe).is_some()
     }
 
+    pub fn can_pay(&self, cost: &[(Block, u16)]) -> bool {
+        self.spent_slots(cost).is_some()
+    }
+
+    pub fn pay(&mut self, cost: &[(Block, u16)]) -> bool {
+        let Some(slots) = self.spent_slots(cost) else {
+            return false;
+        };
+        self.slots = slots;
+        true
+    }
+
     pub fn is_valid(&self) -> bool {
         self.selected < BELT
             && self
@@ -149,15 +166,19 @@ impl Inventory {
                 .iter()
                 .chain(std::iter::once(&self.cursor))
                 .flatten()
-                .all(|stack| {
-                    !matches!(stack.block, Block::Air | Block::Anchor)
-                        && (1..=MAX_STACK).contains(&stack.count)
-                })
+                .copied()
+                .all(valid_stack)
     }
 
     fn crafted_slots(&self, recipe: &Recipe) -> Option<[Option<Stack>; SLOTS]> {
+        let mut slots = self.spent_slots(recipe.inputs)?;
+        let Stack { block, count } = recipe.output;
+        (count > 0 && insert_into(&mut slots, block, count) == 0).then_some(slots)
+    }
+
+    fn spent_slots(&self, cost: &[(Block, u16)]) -> Option<[Option<Stack>; SLOTS]> {
         let mut slots = self.slots;
-        for &(block, mut count) in recipe.inputs {
+        for &(block, mut count) in cost {
             if matches!(block, Block::Air | Block::Anchor) || count == 0 {
                 return None;
             }
@@ -177,9 +198,35 @@ impl Inventory {
                 count -= used;
             }
         }
+        Some(slots)
+    }
+}
 
-        let Stack { block, count } = recipe.output;
-        (count > 0 && insert_into(&mut slots, block, count) == 0).then_some(slots)
+pub(crate) fn valid_stack(stack: Stack) -> bool {
+    !matches!(stack.block, Block::Air | Block::Anchor) && (1..=MAX_STACK).contains(&stack.count)
+}
+
+pub(crate) fn move_stack(source: &mut Option<Stack>, destination: &mut [Option<Stack>]) {
+    if let Some(stack) = *source {
+        let remaining = insert_into(destination, stack.block, stack.count);
+        *source = stack_with_count(stack.block, remaining);
+    }
+}
+
+pub(crate) fn click_stack(target: &mut Option<Stack>, cursor: &mut Option<Stack>, split: bool) {
+    match (*cursor, *target) {
+        (None, Some(stack)) if split => {
+            let taken = stack.count.div_ceil(2);
+            *cursor = stack_with_count(stack.block, taken);
+            *target = stack_with_count(stack.block, stack.count - taken);
+        }
+        (Some(held), placed) if placed.is_none_or(|stack| stack.block == held.block) => {
+            let amount = if split { held.count.min(1) } else { held.count };
+            let remaining = insert_into(std::slice::from_mut(target), held.block, amount);
+            *cursor = stack_with_count(held.block, held.count - (amount - remaining));
+        }
+        _ if !split => std::mem::swap(cursor, target),
+        _ => {}
     }
 }
 

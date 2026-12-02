@@ -7,14 +7,15 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
+use crate::equipment::ToolKind;
 use crate::inventory::{BELT, RECIPES};
 use crate::player::Movement;
 use crate::world::{self, Block, Pos, Realm};
-use crate::{Live, SIM_STEP};
+use crate::{Live, Panel, SIM_STEP};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FPS: usize = 20;
-const FRAMES: usize = 360;
+const FRAMES: usize = 520;
 const MARKS: &[(usize, &str)] = &[
     (3, "01-lowlands"),
     (70, "02-construction"),
@@ -24,6 +25,9 @@ const MARKS: &[(usize, &str)] = &[
     (255, "06-round-trip"),
     (291, "07-underwater"),
     (349, "08-back-ashore"),
+    (417, "09-trestle"),
+    (459, "10-supply-cache"),
+    (486, "11-field-tool"),
 ];
 
 pub async fn record(
@@ -40,6 +44,12 @@ pub async fn record(
         .transpose()?;
 
     let mut return_view = None;
+    let mut gathered = false;
+    let mut trestle_pos = None;
+    let mut cache_pos = None;
+    let mut fixture = None;
+    let mut cached_stone = 0;
+    let tool = ToolKind::FieldAdze;
     for frame in 0..FRAMES {
         let now = frame as f32 / FPS as f32;
         let problem = |why: &str| format!("frame {frame}: {why}");
@@ -61,17 +71,12 @@ pub async fn record(
                     "log in reach",
                 )?;
             }
-            39 => {
-                if live.interact(false, now) != Some(Block::Log) {
-                    return Err(problem("expected to gather a log").into());
+            48 => {
+                if !gathered {
+                    return Err(
+                        problem("expected to gather a log with timed bare-hand work").into(),
+                    );
                 }
-                log(
-                    &mut trace,
-                    live,
-                    frame,
-                    "mine",
-                    "collected log via normal raycast",
-                )?;
             }
             57 => {
                 aim_at_ground(live, false)
@@ -191,6 +196,132 @@ pub async fn record(
                     "breathing reserve recovered above water",
                 )?;
             }
+            362 | 481 => {
+                fixture = None;
+                gathered = false;
+                find_log(live).ok_or_else(|| problem("no reachable worksite log remained"))?;
+                log(&mut trace, live, frame, "cut to worksite", "log in reach")?;
+            }
+            378 => {
+                if !gathered
+                    || !craft_block(live, Block::Boards)
+                    || !craft_block(live, Block::Trestle)
+                    || !craft_block(live, Block::Cache)
+                {
+                    return Err(problem(
+                        "expected to collect spare timber and prepare outpost fixtures",
+                    )
+                    .into());
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "craft",
+                    "prepared a trestle and a supply cache",
+                )?;
+            }
+            390 => {
+                trestle_pos = Some(
+                    place_fixture(live, Block::Trestle, now)
+                        .ok_or_else(|| problem("could not place trestle"))?,
+                );
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "place",
+                    "trestle built through normal raycast",
+                )?;
+            }
+            405 => {
+                let target = trestle_pos.ok_or("no trestle position")?;
+                aim(live, center(target));
+                if live.inspect() != Some(Panel::Trestle(target)) {
+                    return Err(problem("could not inspect the built trestle").into());
+                }
+                fixture = Some(Panel::Trestle(target));
+            }
+            412 => {
+                if !live.game.forge(tool)
+                    || live.game.equipment.equipped() != Some((tool, tool.maximum()))
+                {
+                    return Err(problem("the trestle did not fit a Field Adze").into());
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "forge",
+                    "Field Adze fitted with full durability",
+                )?;
+            }
+            429 => fixture = None,
+            435 => {
+                cache_pos = Some(
+                    place_fixture(live, Block::Cache, now)
+                        .ok_or_else(|| problem("could not place supply cache"))?,
+                );
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "place",
+                    "supply cache built through normal raycast",
+                )?;
+            }
+            447 => {
+                let target = cache_pos.ok_or("no supply cache position")?;
+                aim(live, center(target));
+                if live.inspect() != Some(Panel::Cache(target)) {
+                    return Err(problem("could not inspect the built supply cache").into());
+                }
+                fixture = Some(Panel::Cache(target));
+            }
+            453 => {
+                let (cache, kit) = live
+                    .game
+                    .cache_inventory(cache_pos.ok_or("no supply cache position")?)
+                    .ok_or("missing cache")?;
+                let pocket = kit
+                    .slots
+                    .iter()
+                    .position(|slot| slot.is_some_and(|stack| stack.block == Block::Stone))
+                    .ok_or("no stone left to store")?;
+                cached_stone = kit.slots[pocket].ok_or("stone pocket was empty")?.count;
+                cache.store_from_kit(kit, pocket);
+                let stored: u16 = cache
+                    .slots
+                    .iter()
+                    .flatten()
+                    .filter(|stack| stack.block == Block::Stone)
+                    .map(|stack| stack.count)
+                    .sum();
+                if stored != cached_stone || kit.slots[pocket].is_some() {
+                    return Err(problem("cache transfer did not conserve stone").into());
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "store",
+                    "stone moved from kit to the supply cache",
+                )?;
+            }
+            501 => {
+                if !gathered || live.game.equipment.equipped() != Some((tool, tool.maximum() - 1)) {
+                    return Err(
+                        problem("Wood gathering did not consume exactly one tool use").into(),
+                    );
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "tool",
+                    "collected timber with one use of the fitted Field Adze",
+                )?;
+            }
             _ => {}
         }
 
@@ -229,13 +360,23 @@ pub async fn record(
             live.tick(movement, SIM_STEP, now);
         }
         live.stream(atlas, 4);
-        live.draw(
-            atlas,
-            now,
-            !(85..112).contains(&frame),
-            false,
-            (85..112).contains(&frame),
-        );
+        let work =
+            (33..48).contains(&frame) || (363..378).contains(&frame) || (486..501).contains(&frame);
+        if work && !gathered && live.work(1.0 / FPS as f32, now) == Some(Block::Log) {
+            gathered = true;
+            log(
+                &mut trace,
+                live,
+                frame,
+                "mine",
+                "collected log via normal timed work",
+            )?;
+        }
+        let kit = (85..112).contains(&frame);
+        live.draw(atlas, now, !kit && fixture.is_none(), false, kit);
+        if let Some(panel) = fixture {
+            live.draw_fixture(atlas, panel, now);
+        }
 
         let mark = MARKS.iter().find(|&&(number, _)| number == frame);
         if mark.is_some() || encoder.is_some() {
@@ -250,10 +391,27 @@ pub async fn record(
         next_frame().await;
     }
 
-    live.game.save(&dir.join("round-trip.json"))?;
+    let saved = dir.join("round-trip.json");
+    live.game.save(&saved)?;
+    let mut loaded = crate::session::Expedition::load(&saved)?;
+    let (cache, _) = loaded
+        .cache_inventory(cache_pos.ok_or("missing recorded cache position")?)
+        .ok_or("cache not found after reload")?;
+    let restored_stone: u16 = cache
+        .slots
+        .iter()
+        .flatten()
+        .filter(|stack| stack.block == Block::Stone)
+        .map(|stack| stack.count)
+        .sum();
+    if restored_stone != cached_stone
+        || loaded.equipment.equipped() != Some((tool, tool.maximum() - 1))
+    {
+        return Err("loaded outpost state did not match the saved expedition".into());
+    }
     writeln!(
         trace,
-        "{FRAMES},{},save,saved completed expedition",
+        "{FRAMES},{},reload,tool durability and cache contents restored",
         live.game.terrain.realm.name()
     )?;
     trace.flush()?;
@@ -359,6 +517,23 @@ fn dive_site(live: &mut Live) -> Option<()> {
         }
     }
     None
+}
+
+fn craft_block(live: &mut Live, block: Block) -> bool {
+    RECIPES
+        .iter()
+        .find(|recipe| recipe.output.block == block)
+        .is_some_and(|recipe| live.game.inventory.craft(recipe))
+}
+
+fn place_fixture(live: &mut Live, block: Block, now: f32) -> Option<Pos> {
+    let pocket = live.game.inventory.slots[..BELT]
+        .iter()
+        .position(|stack| stack.is_some_and(|stack| stack.block == block))?;
+    live.game.inventory.selected = pocket;
+    aim_at_ground(live, true)?;
+    let position = live.hit()?.adjacent;
+    (live.interact(true, now) == Some(block)).then_some(position)
 }
 
 fn aim_at_ground(live: &mut Live, waypost: bool) -> Option<()> {

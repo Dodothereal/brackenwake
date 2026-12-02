@@ -12,7 +12,7 @@ cargo build --release --locked
 
 For warmed frame timings, run `./target/release/brackenwake --benchmark .review/frame-times.csv`. It pans a native, fully loaded 1152×720 scene in each realm. Each realm skips 30 warm-up frames and then samples 240. `frame_ms` is the elapsed frame interval with swap throttling requested off. `submit_ms` measures CPU wall time for the draw and command flush, and excludes capture, disk writes, and waiting for the next frame.
 
-The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. The Fieldlife capture adds a lake transect with verified breath depletion and recovery. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run the keyboard and mouse controls manually as a separate check on input.
+The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. Fieldlife adds a lake transect with verified breath depletion and recovery. Outpost continues to a trestle and cache, then checks tool wear and stored supplies after loading the saved expedition. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run the keyboard and mouse controls manually as a separate check on input.
 
 | Evidence | Reviewer checks |
 | --- | --- |

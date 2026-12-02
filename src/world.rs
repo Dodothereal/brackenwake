@@ -48,10 +48,12 @@ pub enum Block {
     Slate = 17,
     Gate = 18,
     Anchor = 19,
+    Cache = 20,
+    Trestle = 21,
 }
 
 impl Block {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Air,
         Self::Grass,
         Self::Dirt,
@@ -72,6 +74,8 @@ impl Block {
         Self::Slate,
         Self::Gate,
         Self::Anchor,
+        Self::Cache,
+        Self::Trestle,
     ];
 
     pub fn name(self) -> &'static str {
@@ -96,6 +100,8 @@ impl Block {
             Self::Slate => "Slate",
             Self::Gate => "Waypost",
             Self::Anchor => "Camp Waypost",
+            Self::Cache => "Supply Cache",
+            Self::Trestle => "Outpost Trestle",
         }
     }
 

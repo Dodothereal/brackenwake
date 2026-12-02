@@ -10,7 +10,9 @@ const LOG_END: usize = GRASS_SIDE + 1;
 const WATER_SIDE: usize = LOG_END + 1;
 const LAMP_CAP: usize = WATER_SIDE + 1;
 const GATE_CAP: usize = LAMP_CAP + 1;
-const FACE_COUNT: usize = GATE_CAP + 1;
+const CACHE_CAP: usize = GATE_CAP + 1;
+const TRESTLE_TOP: usize = CACHE_CAP + 1;
+const FACE_COUNT: usize = TRESTLE_TOP + 1;
 const WIDTH: usize = COLUMNS * CELL;
 const HEIGHT: usize = FACE_COUNT.div_ceil(COLUMNS) * CELL;
 
@@ -73,6 +75,8 @@ fn face_tile(block: Block, normal_y: i32) -> usize {
         (Block::Water, 0) => WATER_SIDE,
         (Block::Lamp, -1 | 1) => LAMP_CAP,
         (Block::Gate, -1 | 1) => GATE_CAP,
+        (Block::Cache, -1 | 1) => CACHE_CAP,
+        (Block::Trestle, -1 | 1) => TRESTLE_TOP,
         (block, _) => block as usize,
     }
 }
@@ -95,6 +99,8 @@ fn paint_atlas() -> Vec<u8> {
             WATER_SIDE => water(false),
             LAMP_CAP => lamp(true),
             GATE_CAP => gate(true),
+            CACHE_CAP => outpost(false, true),
+            TRESTLE_TOP => outpost(true, true),
             _ => match Block::ALL[tile] {
                 Block::Grass => turf.clone(),
                 Block::Dirt => soil.clone(),
@@ -115,6 +121,8 @@ fn paint_atlas() -> Vec<u8> {
                 Block::Slate => slate(),
                 Block::Gate => gate(false),
                 Block::Anchor => anchor(),
+                Block::Cache => outpost(false, false),
+                Block::Trestle => outpost(true, false),
                 Block::Air => unreachable!(),
             },
         };
@@ -1160,6 +1168,46 @@ fn lamp(cap: bool) -> Tile {
     for (x, y) in [(3, 4), (28, 4), (3, 27), (28, 27)] {
         tile.over(x, y, glint, 1.0);
         tile.over(x + 1, y + 1, dark, 0.94);
+    }
+    tile
+}
+
+fn outpost(work: bool, top: bool) -> Tile {
+    let mut tile = boards();
+    let brown = [58, 39, 29];
+    let amber = [204, 163, 98];
+    let jade = [57, 112, 104];
+    let grey = [82, 102, 106];
+    for edge in [2., 29.] {
+        tile.stroke(&[(edge, 0.), (edge, 31.)], 1.15, brown, 0.88);
+        tile.stroke(&[(0., edge), (31., edge)], 1.15, brown, 0.88);
+        for other in [3., 28.] {
+            tile.stroke(&[(edge, other), (edge, other + 0.16)], 1.45, amber, 0.93);
+        }
+    }
+    if work && top {
+        tile.stroke(&[(6., 24.), (25., 7.)], 6.0, jade, 0.86);
+        tile.stroke(&[(9., 25.), (24., 11.)], 0.82, amber, 0.83);
+        for k in 0..5 {
+            let x = 11. + k as f32 * 2.8;
+            let y = 23. - k as f32 * 2.4;
+            tile.stroke(&[(x - 1., y - 2.), (x + 1., y + 0.3)], 0.45, amber, 0.88);
+        }
+    } else if work {
+        for y in [7., 23.] {
+            tile.stroke(&[(1., y), (30., y)], 2.05, grey, 0.73);
+        }
+        tile.stroke(&[(8., 26.), (23., 9.)], 2.28, brown, 0.87);
+    } else {
+        for x in [9., 23.] {
+            tile.stroke(&[(x, 2.), (x, 29.)], 1.45, jade, 0.92);
+            tile.stroke(&[(x + 0.6, 3.), (x + 0.6, 28.)], 0.52, amber, 0.54);
+        }
+        if !top {
+            tile.stroke(&[(4., 10.), (28., 10.)], 0.78, brown, 0.90);
+            tile.stroke(&[(16., 11.6), (16., 12.5)], 3.3, amber, 0.92);
+            tile.stroke(&[(16., 11.4), (16., 13.1)], 0.82, brown, 1.0);
+        }
     }
     tile
 }
