@@ -1,5 +1,6 @@
 //! Deterministic wildlife in small, terrain-checked habitat patches.
 
+mod concealment;
 mod rig;
 #[cfg(test)]
 mod tests;
@@ -13,9 +14,12 @@ use crate::player::raycast;
 use crate::session::Terrain;
 use crate::world::{self, Block, MAX_Y, MIN_Y, Pos, Realm};
 
+use concealment::View;
+
 const SLOTS: usize = 2;
 const STEP: f32 = 1.0 / 60.0;
 const SURVEY_TICKS: u64 = 30;
+const SURVEY_FINALISTS: usize = 4;
 const EYE_HEIGHT: f32 = 1.62;
 const SHY_DISTANCE: f32 = 3.15;
 const SAFE_DISTANCE: f32 = 4.65;
@@ -31,8 +35,10 @@ pub struct GroundFaunaObservation {
 }
 
 pub struct GroundFauna {
+    // The survey focus can move independently of each animal's home site.
     site: Option<Site>,
     animals: [Option<Animal>; SLOTS],
+    last_player: Option<Vec3>,
     tick: u64,
     accumulator: f64,
     mesh: RefCell<Mesh>,
@@ -43,6 +49,7 @@ impl GroundFauna {
         Self {
             site: None,
             animals: [None; SLOTS],
+            last_player: None,
             tick: 0,
             accumulator: 0.0,
             mesh: RefCell::new(Mesh {
@@ -56,6 +63,7 @@ impl GroundFauna {
     pub fn clear(&mut self) {
         self.site = None;
         self.animals.fill(None);
+        self.last_player = None;
         self.tick = 0;
         self.accumulator = 0.0;
     }
@@ -65,43 +73,63 @@ impl GroundFauna {
         if dt <= 0.0 || !dt.is_finite() || !player.is_finite() {
             return;
         }
-        let arrival = Site::arrival(terrain);
-        let at_arrival = arrival.near(player, 23.0, 9.0);
-        if !self.site.is_some_and(|site| {
-            site.key == arrival.key
-                && (site.arrival || !at_arrival)
-                && site.near(player, if site.arrival { 29.0 } else { 23.0 }, 11.0)
-        }) {
+        if self
+            .site
+            .is_some_and(|site| site.key != (terrain.seed, terrain.realm))
+        {
             self.clear();
-            self.site = Some(if at_arrival {
-                arrival
-            } else {
-                Site::local(player, terrain)
-            });
         }
-        let site = self.site.unwrap();
         self.accumulator += f64::from(dt.min(0.25));
         while self.accumulator >= f64::from(STEP) {
-            self.fixed_step(site, player, terrain);
+            self.fixed_step(player, terrain);
             self.accumulator -= f64::from(STEP);
         }
     }
 
-    fn fixed_step(&mut self, site: Site, player: Vec3, terrain: &Terrain) {
+    fn fixed_step(&mut self, player: Vec3, terrain: &Terrain) {
+        let arrival = Site::arrival(terrain);
+        let at_arrival = arrival.near(player, 23.0, 9.0);
+        let site = self
+            .site
+            .filter(|site| {
+                (site.arrival || !at_arrival)
+                    && site.near(player, if site.arrival { 29.0 } else { 23.0 }, 11.0)
+            })
+            .unwrap_or_else(|| {
+                if at_arrival {
+                    arrival
+                } else {
+                    Site::local(player, terrain)
+                }
+            });
+        // Camp animals are part of the opening vista. Subsequent admissions,
+        // including a return to camp or a refill after mining, must be hidden.
+        let opening_camp = self.site.is_none() && site.arrival;
+        self.site = Some(site);
+        let previous = self.last_player.replace(player).unwrap_or(player);
+        let view = View::new(previous, player);
+        let surveying = self.tick.is_multiple_of(SURVEY_TICKS);
         let species = Species::of(site.key.1);
         for slot in 0..SLOTS {
             let neighbor = self.animals[1 - slot].map(|animal| animal.position);
             let animal = &mut self.animals[slot];
             if let Some(active) = animal {
-                if footing(terrain, species, active.position, active.position).is_some() {
-                    active.advance(terrain, site, species, player, neighbor);
-                } else {
+                if footing(terrain, species, active.position, active.position).is_none() {
                     *animal = None;
+                    continue;
                 }
-            } else if self.tick.is_multiple_of(SURVEY_TICKS)
-                && let Some(home) = survey(terrain, site, species, slot, neighbor, Some(player))
-            {
-                *animal = Some(Animal::new(site, species, slot, home));
+                if !surveying
+                    || active.site == site
+                    || !view.hides(terrain, species, active.position)
+                {
+                    active.advance(terrain, species, player, neighbor);
+                    continue;
+                }
+            }
+            if surveying {
+                let concealment = (!opening_camp).then_some(view);
+                *animal = survey(terrain, site, species, slot, neighbor, player, concealment)
+                    .map(|home| Animal::new(site, species, slot, home));
             }
         }
         self.tick = self.tick.wrapping_add(1);
@@ -212,7 +240,7 @@ impl Species {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Site {
     origin: Vec3,
     key: (u64, Realm),
@@ -353,10 +381,16 @@ fn survey(
     species: Species,
     slot: usize,
     neighbor: Option<Vec3>,
-    player: Option<Vec3>,
+    player: Vec3,
+    concealment: Option<View>,
 ) -> Option<Vec3> {
     let mut random = site.random(slot);
-    let mut best = None;
+    let mut best = [None; SURVEY_FINALISTS];
+    let ranked = if concealment.is_some() {
+        &mut best[..]
+    } else {
+        &mut best[..1]
+    };
     let arrival_eye = site.origin + Vec3::Y * EYE_HEIGHT;
     let sign = if slot == 0 { -1.0 } else { 1.0 };
     // Prefer the entrance vista. A steep or obstructed clearing can use the side terraces.
@@ -390,9 +424,7 @@ fn survey(
         for dy in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, -7, -8] {
             let p = target + Vec3::Y * dy as f32;
             let surface = terrain.sample([x, y + dy - 1, z]);
-            if !natural_ground(surface)
-                || player.is_some_and(|feet| feet.distance_squared(p) < SHY_DISTANCE.powi(2))
-            {
+            if !natural_ground(surface) || player.distance_squared(p) < SHY_DISTANCE.powi(2) {
                 continue;
             }
             let mut score =
@@ -408,7 +440,10 @@ fn survey(
                     continue;
                 }
             }
-            if best.is_some_and(|(previous, _)| score + 2.15 <= previous)
+            if ranked
+                .last()
+                .unwrap()
+                .is_some_and(|(previous, _)| score + 2.15 <= previous)
                 || footing(terrain, species, p, p).is_none()
             {
                 continue;
@@ -419,12 +454,20 @@ fn survey(
             {
                 score += 2.15;
             }
-            if best.is_none_or(|(previous, _)| score > previous) {
-                best = Some((score, p));
+            if let Some(index) = ranked
+                .iter()
+                .position(|entry| entry.is_none_or(|(previous, _)| score > previous))
+            {
+                ranked[index..].rotate_right(1);
+                ranked[index] = Some((score, p));
             }
         }
     }
-    best.map(|(_, position)| position)
+    ranked
+        .iter()
+        .flatten()
+        .map(|&(_, position)| position)
+        .find(|&position| concealment.is_none_or(|view| view.hides(terrain, species, position)))
 }
 
 /// Initial pose targets for the generated arrival, in slot order, after local chunks are ready.
@@ -432,10 +475,10 @@ fn survey(
 pub fn arrival_encounters(terrain: &Terrain) -> [Option<Vec3>; SLOTS] {
     let site = Site::arrival(terrain);
     let species = Species::of(terrain.realm);
-    let first = survey(terrain, site, species, 0, None, Some(site.origin));
+    let first = survey(terrain, site, species, 0, None, site.origin, None);
     [
         first,
-        survey(terrain, site, species, 1, first, Some(site.origin)),
+        survey(terrain, site, species, 1, first, site.origin, None),
     ]
 }
 
@@ -463,6 +506,7 @@ pub enum GroundFaunaState {
 
 #[derive(Clone, Copy)]
 struct Animal {
+    site: Site,
     home: Vec3,
     position: Vec3,
     goal: Vec3,
@@ -484,6 +528,7 @@ impl Animal {
         let side = if slot == 0 { 1.0 } else { -1.0 };
         let toward_arrival = heading((site.origin - home).xz());
         Self {
+            site,
             home,
             position: home,
             goal: home,
@@ -512,7 +557,6 @@ impl Animal {
     fn advance(
         &mut self,
         terrain: &Terrain,
-        site: Site,
         species: Species,
         player: Vec3,
         neighbor: Option<Vec3>,
@@ -550,12 +594,8 @@ impl Animal {
                     let pause = self.random.range(0.85, 1.45);
                     self.enter(GroundFaunaState::Sense, pause);
                 }
-                GroundFaunaState::Sense => {
-                    self.set_out(terrain, site, species, player, neighbor, false)
-                }
-                GroundFaunaState::Alert => {
-                    self.set_out(terrain, site, species, player, neighbor, true)
-                }
+                GroundFaunaState::Sense => self.set_out(terrain, species, player, neighbor, false),
+                GroundFaunaState::Alert => self.set_out(terrain, species, player, neighbor, true),
                 GroundFaunaState::Move => {
                     let pause = self.random.range(1.6, 3.75);
                     self.enter(
@@ -568,7 +608,7 @@ impl Animal {
                     );
                 }
                 GroundFaunaState::Shelter | GroundFaunaState::BackAway if constrained => {
-                    self.set_out(terrain, site, species, player, neighbor, true);
+                    self.set_out(terrain, species, player, neighbor, true);
                 }
                 GroundFaunaState::BackAway | GroundFaunaState::Shelter => {
                     self.enter(GroundFaunaState::Sense, 1.15)
@@ -591,7 +631,7 @@ impl Animal {
                 } else if angle_delta(self.yaw, wanted).abs() < 0.55 {
                     let step = direction * path.length().min(speed * STEP);
                     let next = self.position + vec3(step.x, 0.0, step.y);
-                    if can_move(terrain, site, species, self.position, next, neighbor)
+                    if can_move(terrain, self.site, species, self.position, next, neighbor)
                         && (!arrives_near
                             || (next - player).xz().length_squared() > 1.25f32.powi(2)
                             || (next - player).xz().length_squared() >= distance * distance)
@@ -628,7 +668,6 @@ impl Animal {
     fn set_out(
         &mut self,
         terrain: &Terrain,
-        site: Site,
         species: Species,
         player: Vec3,
         neighbor: Option<Vec3>,
@@ -653,7 +692,7 @@ impl Animal {
             for travel in [length, length * 0.55] {
                 let goal = self.position + vec3(direction.x, 0.0, direction.y) * travel;
                 if goal.xz().distance_squared(self.home.xz()) > LEASH * LEASH
-                    || !can_move(terrain, site, species, self.position, goal, neighbor)
+                    || !can_move(terrain, self.site, species, self.position, goal, neighbor)
                 {
                     continue;
                 }

@@ -191,3 +191,177 @@ fn animated_mesh_respects_envelope_and_single_batch_budget() {
         }
     }
 }
+
+#[test]
+fn chalkglass_descent_cannot_pop_in_the_exposed_ledge_animal() {
+    let game = exped(DEFAULT_SEED, Realm::Skyreach);
+    let terrain = &game.terrain;
+    let species = Species::Spindler;
+    // Successive fixed-step feet at the RC2 boundary and the site's exposed ledge.
+    let before = vec3(2.498_124_1, 24.0, -17.297_943);
+    let descending = vec3(2.498_820_3, 23.994_999, -17.372_94);
+    let resting = vec3(2.500_212_7, 23.0, -17.522_934);
+    let local_site = Site::local(descending, terrain);
+    let ledge = survey(terrain, local_site, species, 1, None, descending, None).unwrap();
+    assert!(ledge.abs_diff_eq(vec3(2.115_303_5, 25.0, -20.780_518), 0.000_1));
+    for feet in [before, descending] {
+        assert!(visible(
+            terrain,
+            feet + Vec3::Y * EYE_HEIGHT,
+            ledge + Vec3::Y * (species.bounds().y * 0.5)
+        ));
+    }
+    assert!(footing(terrain, species, ledge, ledge).is_some());
+
+    let mut walking = GroundFauna::new();
+    walking.tick(STEP, game.player.position, terrain);
+    for _ in 1..SURVEY_TICKS {
+        walking.tick(STEP, before, terrain);
+    }
+    assert!(walking.site.unwrap().arrival);
+
+    for mut wildlife in [walking, GroundFauna::new()] {
+        let mut previous = before;
+        for player in [descending, resting] {
+            for _ in 0..=SURVEY_TICKS {
+                let homes = wildlife
+                    .animals
+                    .map(|animal| animal.map(|active| active.home));
+                wildlife.tick(STEP, player, terrain);
+                assert!(!wildlife.site.unwrap().arrival);
+                for (slot, animal) in wildlife.animals.iter().enumerate() {
+                    let Some(animal) = animal else { continue };
+                    assert!(!animal.home.abs_diff_eq(ledge, 0.000_1));
+                    if homes[slot] != Some(animal.home) {
+                        assert!(View::new(previous, player).hides(
+                            terrain,
+                            species,
+                            animal.position
+                        ));
+                    }
+                }
+                previous = player;
+            }
+        }
+    }
+}
+
+#[test]
+fn visible_residents_keep_their_home_and_phase_at_horizontal_and_vertical_boundaries() {
+    let game = exped(DEFAULT_SEED, Realm::Skyreach);
+    let terrain = &game.terrain;
+    let camp = game.player.position;
+    for (inside, outside) in [
+        (camp + Vec3::Y * 11.0, camp + Vec3::Y * 11.02),
+        (camp + vec3(0.0, 10.0, 28.9), camp + vec3(0.0, 10.0, 29.1)),
+    ] {
+        let mut wildlife = GroundFauna::new();
+        wildlife.tick(STEP, camp, terrain);
+        for _ in 1..SURVEY_TICKS {
+            wildlife.tick(STEP, inside, terrain);
+        }
+        let established = wildlife.animals;
+        assert!(wildlife.site.unwrap().arrival);
+
+        wildlife.tick(STEP, outside, terrain);
+        assert!(!wildlife.site.unwrap().arrival);
+        assert_eq!(wildlife.tick, SURVEY_TICKS + 1);
+        let mut tested = 0;
+        for (slot, resident) in established.iter().enumerate() {
+            let resident = resident.unwrap();
+            if visible(
+                terrain,
+                outside + Vec3::Y * EYE_HEIGHT,
+                resident.position + Vec3::Y * 0.63,
+            ) {
+                tested += 1;
+                let active = wildlife.animals[slot].unwrap();
+                assert_eq!(active.site.origin, camp);
+                assert_eq!(resident.home, active.home);
+                assert_eq!(resident.age + STEP, active.age);
+                assert!(resident.position.distance(active.position) <= STEP);
+            }
+        }
+        assert!(
+            tested > 0,
+            "test observer at {outside:?} needs a view of camp"
+        );
+    }
+}
+
+#[test]
+fn only_full_opaque_cover_conceals_the_animated_envelope() {
+    let mut game = exped(DEFAULT_SEED, Realm::Skyreach);
+    let species = Species::Spindler;
+    let player = vec3(4.88, 52.73, 4.5);
+    let target = vec3(4.88, 53.72, 8.5);
+    let torso = target + Vec3::Y * 0.63;
+    let eye = player + Vec3::Y * EYE_HEIGHT;
+    let view = View::new(player, player);
+    game.build(Hit {
+        block: [0; 3],
+        adjacent: [4, 54, 6],
+        distance: 0.0,
+    })
+    .unwrap();
+    assert!(!visible(&game.terrain, eye, torso));
+    let animal = Animal::new(Site::arrival(&game.terrain), species, 0, target);
+    let mut vertices = Vec::new();
+    rig::assemble(&mut vertices, species, &animal, Vec3::ONE);
+    assert!(
+        vertices
+            .iter()
+            .any(|vertex| visible(&game.terrain, eye, vertex.position))
+    );
+    assert!(!view.hides(&game.terrain, species, target));
+
+    for y in 53..=54 {
+        for x in 3..=5 {
+            if [x, y] != [4, 54] {
+                game.build(Hit {
+                    block: [0; 3],
+                    adjacent: [x, y, 6],
+                    distance: 0.0,
+                })
+                .unwrap();
+            }
+        }
+    }
+    assert!(view.hides(&game.terrain, species, target));
+    game.terrain.chunks.remove(&world::region_at([4, 54, 6]));
+    assert!(!view.hides(&game.terrain, species, target));
+}
+
+#[test]
+fn a_hidden_local_resident_can_later_be_seen_with_the_same_home() {
+    let game = exped(DEFAULT_SEED, Realm::Skyreach);
+    let terrain = &game.terrain;
+    let feet = vec3(2.5, 24.0, -16.5);
+    let mut wildlife = GroundFauna::new();
+    wildlife.tick(STEP, feet, terrain);
+    let (slot, resident) = wildlife
+        .animals
+        .iter()
+        .copied()
+        .enumerate()
+        .find_map(|(slot, animal)| Some((slot, animal?)))
+        .expect("the local site has a hidden Spindler");
+    let species = Species::Spindler;
+    assert!(!resident.site.arrival);
+    assert!(View::new(feet, feet).hides(terrain, species, resident.position));
+    assert!(footing(terrain, species, resident.position, resident.position).is_some());
+
+    let overlook = resident.position + Vec3::Y * 8.0;
+    assert!(visible(
+        terrain,
+        overlook + Vec3::Y * EYE_HEIGHT,
+        resident.position + Vec3::Y * 0.63
+    ));
+    for _ in 0..SURVEY_TICKS {
+        wildlife.tick(STEP, overlook, terrain);
+    }
+    let revealed = wildlife.animals[slot].unwrap();
+    assert_eq!(revealed.home, resident.home);
+    assert!(revealed.age > resident.age);
+    assert!(wildlife.site.unwrap().origin != resident.site.origin);
+}
