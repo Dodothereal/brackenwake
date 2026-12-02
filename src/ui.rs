@@ -27,6 +27,8 @@ pub struct Hud<'a> {
     pub notice: Option<&'a str>,
     pub flying: bool,
     pub fps: Option<i32>,
+    pub health: f32,
+    pub breath: f32,
 }
 
 // Draw and hit-test in the same logical coordinates at every window size.
@@ -255,6 +257,36 @@ pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
         readout.right(&status, readout_width - 12.0, 43.0, 13, TEAL);
     }
 
+    let meters = readout.sub(
+        0.0,
+        if a.fps.is_some() || a.flying {
+            65.0
+        } else {
+            42.0
+        },
+    );
+    meters.plate(Rect::new(
+        0.0,
+        0.0,
+        readout_width,
+        if a.breath < 0.995 { 49.0 } else { 29.0 },
+    ));
+    draw_vital(
+        meters,
+        readout_width,
+        15.0,
+        "CONDITION",
+        a.health,
+        if a.health < 0.35 {
+            color_u8!(247, 130, 103, 255)
+        } else {
+            AMBER
+        },
+    );
+    if a.breath < 0.995 {
+        draw_vital(meters, readout_width, 35.0, "BREATH", a.breath, TEAL);
+    }
+
     let belt_width = 568.0;
     let belt_x = (screen.x - belt_width) * 0.5;
     let belt_y = screen.y - 135.0;
@@ -295,6 +327,18 @@ pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
     }
 }
 
+fn draw_vital(c: Canvas, width: f32, y: f32, label: &str, value: f32, color: Color) {
+    c.text(label, 10.0, y + 3.0, 13, MUTED);
+    let span = (width - 99.0) / 10.0;
+    for segment in 0..10 {
+        let x = width - 11.0 - (10 - segment) as f32 * span;
+        let inside = Rect::new(x, y - 4.0, span - 2.0, 8.0);
+        c.rect(inside, RULE);
+        let filled = (value * 10.0 - segment as f32).clamp(0.0, 1.0);
+        c.rect(Rect::new(x, inside.y, inside.w * filled, inside.h), color);
+    }
+}
+
 fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas) {
     c.plate(Rect::new(0.0, 0.0, 568.0, 112.0));
     c.text("QUICK BELT", 14.0, 20.0, 13, AMBER);
@@ -321,7 +365,7 @@ fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas) {
 }
 
 fn draw_reticle(c: Canvas, target: Option<Block>) {
-    let ink = if matches!(target, Some(Block::Gate)) {
+    let ink = if target.is_some_and(Block::is_waypost) {
         TEAL
     } else {
         PARCHMENT
@@ -338,8 +382,8 @@ fn draw_reticle(c: Canvas, target: Option<Block>) {
     }
     c.diamond(0.0, 0.0, 1.5, ink);
     if let Some(block) = target {
-        let waypost = matches!(block, Block::Gate);
-        let name = if waypost { "Waypost" } else { block.name() };
+        let waypost = block.is_waypost();
+        let name = block.name();
         let width = (text_width(name, 15) + 28.0).max(if waypost { 102.0 } else { 62.0 });
         c.rect(
             Rect::new(-width * 0.5, 23.0, width, if waypost { 46.0 } else { 25.0 }),

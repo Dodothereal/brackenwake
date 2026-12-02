@@ -114,6 +114,7 @@ fn paint_atlas() -> Vec<u8> {
                 Block::Lamp => lamp(false),
                 Block::Slate => slate(),
                 Block::Gate => gate(false),
+                Block::Anchor => anchor(),
                 Block::Air => unreachable!(),
             },
         };
@@ -1160,6 +1161,20 @@ fn lamp(cap: bool) -> Tile {
         tile.over(x, y, glint, 1.0);
         tile.over(x + 1, y + 1, dark, 0.94);
     }
+    tile
+}
+
+fn anchor() -> Tile {
+    let mut tile = gate(false);
+    for line in &mut tile.pigment {
+        for ink in line {
+            let value = f32::from(ink[1]);
+            *ink = mix(*ink, [225, 163, 87], 0.26 * (value / 255.0));
+        }
+    }
+    let gold = [219, 167, 96];
+    tile.stroke(&[(4., 25.), (4., 28.), (8., 28.)], 0.66, gold, 0.85);
+    tile.stroke(&[(27., 25.), (27., 28.), (23., 28.)], 0.66, gold, 0.85);
     tile
 }
 

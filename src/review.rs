@@ -9,12 +9,12 @@ use macroquad::prelude::*;
 use crate::art::Atlas;
 use crate::inventory::{BELT, RECIPES};
 use crate::player::Movement;
-use crate::world::{self, Block, Pos};
+use crate::world::{self, Block, Pos, Realm};
 use crate::{Live, SIM_STEP};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FPS: usize = 20;
-const FRAMES: usize = 260;
+const FRAMES: usize = 360;
 const MARKS: &[(usize, &str)] = &[
     (3, "01-lowlands"),
     (70, "02-construction"),
@@ -22,6 +22,8 @@ const MARKS: &[(usize, &str)] = &[
     (154, "04-cinderdeep"),
     (223, "05-skyreach"),
     (255, "06-round-trip"),
+    (291, "07-underwater"),
+    (349, "08-back-ashore"),
 ];
 
 pub async fn record(
@@ -37,6 +39,7 @@ pub async fn record(
         .map(|path| Encoder::new(path, &dir.join("expedition.mp4")))
         .transpose()?;
 
+    let mut return_view = None;
     for frame in 0..FRAMES {
         let now = frame as f32 / FPS as f32;
         let problem = |why: &str| format!("frame {frame}: {why}");
@@ -130,6 +133,64 @@ pub async fn record(
                     "waypost activation via normal raycast",
                 )?;
             }
+            260 => {
+                let player = &live.game.player;
+                return_view = Some((player.position, player.yaw, player.pitch));
+                dive_site(live)
+                    .ok_or_else(|| problem("water at least two blocks deep was not located"))?;
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "cut to lake",
+                    "breathing point placed under water",
+                )?;
+                live.notify("Lake transect", now);
+            }
+            300 => {
+                if live.game.vitals.breath() >= 0.98 {
+                    return Err(
+                        problem("expected the underwater breath reserve to decrease").into(),
+                    );
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "dive",
+                    "breathing reserve decreased while submerged",
+                )?;
+            }
+            338 => {
+                let (position, yaw, pitch) = return_view.take().ok_or("missing return view")?;
+                let player = &mut live.game.player;
+                player.position = position;
+                player.yaw = yaw;
+                player.pitch = pitch;
+                player.velocity = Vec3::ZERO;
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "cut to dry camp",
+                    "breathing reserve is replenishing",
+                )?;
+            }
+            355 => {
+                if live.game.vitals.breath() < 0.99 {
+                    return Err(problem(
+                        "expected the air reserve to recover after leaving the lake",
+                    )
+                    .into());
+                }
+                log(
+                    &mut trace,
+                    live,
+                    frame,
+                    "breathe",
+                    "breathing reserve recovered above water",
+                )?;
+            }
             _ => {}
         }
 
@@ -148,6 +209,10 @@ pub async fn record(
                 forward: -0.20,
                 ..Movement::default()
             },
+            304..=336 => Movement {
+                jump: true,
+                ..Movement::default()
+            },
             212..=230 => Movement {
                 right: -0.22,
                 ..Movement::default()
@@ -161,7 +226,7 @@ pub async fn record(
             _ => {}
         }
         for _ in 0..6 {
-            live.tick(movement, SIM_STEP);
+            live.tick(movement, SIM_STEP, now);
         }
         live.stream(atlas, 4);
         live.draw(
@@ -265,6 +330,37 @@ fn find_log(live: &mut Live) -> Option<()> {
     None
 }
 
+fn dive_site(live: &mut Live) -> Option<()> {
+    let terrain = &live.game.terrain;
+    let [x, _, z] = world::spawn(terrain.seed, terrain.realm);
+    for r in 1..=34_i32 {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx.abs().max(dz.abs()) != r {
+                    continue;
+                }
+                let [wx, wz] = [x + dx, z + dz];
+                let surface = (world::MIN_Y + 2..world::MAX_Y - 1).rev().find(|&y| {
+                    terrain.sample([wx, y, wz]) == Block::Water
+                        && terrain.sample([wx, y - 1, wz]) == Block::Water
+                        && terrain.sample([wx, y - 2, wz]) == Block::Water
+                        && terrain.sample([wx, y + 1, wz]) == Block::Air
+                });
+                if let Some(y) = surface {
+                    let player = &mut live.game.player;
+                    player.position = vec3(wx as f32 + 0.5, y as f32 - 1.6, wz as f32 + 0.5);
+                    player.yaw = 0.32;
+                    player.pitch = -0.10;
+                    player.velocity = Vec3::ZERO;
+                    player.grounded = false;
+                    return Some(());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn aim_at_ground(live: &mut Live, waypost: bool) -> Option<()> {
     let original = live.game.player.yaw;
     for offset in if waypost {
@@ -293,7 +389,7 @@ fn aim_at_marker(live: &mut Live) -> Option<()> {
         for z in -4..=4 {
             for y in -3..=3 {
                 let target = [p[0] + x, p[1] + y, p[2] + z];
-                if live.game.terrain.sample(target) == Block::Gate {
+                if live.game.terrain.sample(target).is_waypost() {
                     aim(live, center(target));
                     if live.hit().is_some_and(|hit| hit.block == target) {
                         return Some(());
@@ -377,4 +473,40 @@ impl Drop for Encoder {
             let _ = self.child.wait();
         }
     }
+}
+
+pub async fn benchmark(live: &mut Live, atlas: &Atlas, path: &Path) -> Result<()> {
+    use std::time::Instant;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut trace = BufWriter::new(File::create(path)?);
+    writeln!(trace, "realm,frame,frame_ms,submit_ms")?;
+    for realm in Realm::ALL {
+        live.arrive(realm, 0.0);
+        live.travel_flash = 0.0;
+        live.stream(atlas, 81);
+        for frame in 0..270 {
+            let time = (frame + 1) as f32 * (1.0 / 60.0);
+            live.game.player.yaw = (time * 0.88).sin() * 0.61;
+            let start = Instant::now();
+            live.draw(atlas, time, true, false, false);
+            unsafe { get_internal_gl() }.flush();
+            let submit_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            next_frame().await;
+            if frame >= 30 {
+                let frame_ms = f64::from(get_frame_time()) * 1_000.0;
+                writeln!(
+                    trace,
+                    "{},{},{frame_ms:.5},{submit_ms:.5}",
+                    realm.name(),
+                    frame - 30
+                )?;
+            }
+        }
+    }
+    trace.flush()?;
+    println!("Recorded 720 warmed frames in {}", path.display());
+    Ok(())
 }

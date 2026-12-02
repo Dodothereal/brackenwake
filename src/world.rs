@@ -47,10 +47,11 @@ pub enum Block {
     Lamp = 16,
     Slate = 17,
     Gate = 18,
+    Anchor = 19,
 }
 
 impl Block {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Air,
         Self::Grass,
         Self::Dirt,
@@ -70,6 +71,7 @@ impl Block {
         Self::Lamp,
         Self::Slate,
         Self::Gate,
+        Self::Anchor,
     ];
 
     pub fn name(self) -> &'static str {
@@ -92,7 +94,8 @@ impl Block {
             Self::Brick => "Brick",
             Self::Lamp => "Lamp",
             Self::Slate => "Slate",
-            Self::Gate => "Gate",
+            Self::Gate => "Waypost",
+            Self::Anchor => "Camp Waypost",
         }
     }
 
@@ -106,6 +109,10 @@ impl Block {
 
     pub fn opaque(self) -> bool {
         self.solid() && self != Self::Leaves
+    }
+
+    pub fn is_waypost(self) -> bool {
+        matches!(self, Self::Gate | Self::Anchor)
     }
 
     pub fn is_liquid(self) -> bool {

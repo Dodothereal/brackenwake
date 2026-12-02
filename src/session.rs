@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::inventory::Inventory;
 use crate::player::{Hit, Player, raycast};
+use crate::vitals::Vitals;
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Edit {
@@ -31,6 +32,8 @@ struct Save {
     pitch: f32,
     flying: bool,
     inventory: Inventory,
+    #[serde(default)]
+    vitals: Vitals,
     edits: Vec<Edit>,
 }
 
@@ -113,6 +116,7 @@ pub struct Expedition {
     pub terrain: Terrain,
     pub player: Player,
     pub inventory: Inventory,
+    pub vitals: Vitals,
 }
 
 impl Expedition {
@@ -123,6 +127,7 @@ impl Expedition {
             terrain,
             player,
             inventory: Inventory::starter(),
+            vitals: Vitals::default(),
         }
     }
 
@@ -159,12 +164,16 @@ impl Expedition {
 
     pub fn recover(&mut self) {
         self.player = Self::arrival(&mut self.terrain, false);
+        self.vitals = Vitals::default();
     }
 
     pub fn mine(&mut self, hit: Hit) -> Result<Block, &'static str> {
         let block = self.terrain.sample(hit.block);
         if hit.block[1] <= world::MIN_Y || !block.selectable() {
             return Err("This layer cannot be collected");
+        }
+        if block == Block::Anchor {
+            return Err("Camp Wayposts are fixed in the terrain");
         }
         if self.inventory.insert(block, 1) != 0 {
             return Err("Field kit is full");
@@ -207,12 +216,13 @@ impl Expedition {
 
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let save: Save = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-        if save.schema != SCHEMA || save.generator != world::GENERATOR_VERSION {
+        if !(1..=SCHEMA).contains(&save.schema) || save.generator != world::GENERATOR_VERSION {
             return Err(
                 "this expedition was written with an unsupported save or terrain version".into(),
             );
         }
         if !save.inventory.is_valid()
+            || !save.vitals.valid()
             || save
                 .location
                 .iter()
@@ -250,6 +260,7 @@ impl Expedition {
             terrain,
             player,
             inventory: save.inventory,
+            vitals: save.vitals,
         })
     }
 
@@ -271,6 +282,7 @@ impl Expedition {
                     pitch: self.player.pitch,
                     flying: self.player.flying,
                     inventory: self.inventory.clone(),
+                    vitals: self.vitals.clone(),
                     edits: self.terrain.edits(),
                 },
             )?;
@@ -304,7 +316,7 @@ fn ensure_waypost(terrain: &mut Terrain, spawn: Pos, player: &Player) {
             }
             terrain.prepare(world::region_at(pos));
             let block = terrain.sample(pos);
-            if block != Block::Gate
+            if !block.is_waypost()
                 && (block != Block::Air || !terrain.sample([pos[0], pos[1] - 1, pos[2]]).solid())
             {
                 continue;
@@ -321,14 +333,14 @@ fn ensure_waypost(terrain: &mut Terrain, spawn: Pos, player: &Player) {
             if !visible {
                 continue;
             }
-            if block == Block::Gate {
+            if block.is_waypost() {
                 return;
             }
             free.get_or_insert(pos);
         }
     }
     if let Some(pos) = free {
-        terrain.set(pos, Block::Gate);
+        terrain.set(pos, Block::Anchor);
     }
 }
 
@@ -389,5 +401,58 @@ mod tests {
         assert_eq!(loaded.player.yaw, -0.75);
         loaded.travel(Realm::Lowlands);
         assert_eq!(loaded.terrain.sample(p), Block::Lamp);
+    }
+
+    #[test]
+    fn legacy_snapshot_loads_with_full_vitals_and_saves_as_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.json");
+        let game = Expedition::new(DEFAULT_SEED);
+        game.save(&path).unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["schema"] = 1.into();
+        data.as_object_mut().unwrap().remove("vitals");
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+
+        let loaded = Expedition::load(&path).unwrap();
+        assert_eq!(loaded.vitals.health(), 1.0);
+        assert_eq!(loaded.vitals.breath(), 1.0);
+        assert_eq!(loaded.player.position, game.player.position);
+        loaded.save(&path).unwrap();
+        let latest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(latest["schema"], 2);
+    }
+
+    #[test]
+    fn arrival_posts_work_and_cannot_be_duplicated_as_inventory() {
+        let mut game = Expedition::new(DEFAULT_SEED);
+        game.travel(Realm::Cinderdeep);
+        let post = game
+            .terrain
+            .edits()
+            .into_iter()
+            .find(|edit| edit.realm == Realm::Cinderdeep && edit.block == Block::Anchor)
+            .unwrap();
+        let previous_kit = game.inventory.slots;
+        let error = game
+            .mine(Hit {
+                block: post.pos,
+                adjacent: post.pos,
+                distance: 2.0,
+            })
+            .unwrap_err();
+        assert_eq!(error, "Camp Wayposts are fixed in the terrain");
+        assert_eq!(game.inventory.slots, previous_kit);
+        assert_eq!(game.terrain.sample(post.pos), Block::Anchor);
+        game.travel(Realm::Skyreach);
+        game.travel(Realm::Cinderdeep);
+        let count = game
+            .terrain
+            .edits()
+            .into_iter()
+            .filter(|edit| edit.realm == Realm::Cinderdeep && edit.block == Block::Anchor)
+            .count();
+        assert_eq!(count, 1);
     }
 }

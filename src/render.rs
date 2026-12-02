@@ -1,6 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use macroquad::miniquad::{Comparison, CullFace, PipelineParams, UniformDesc, UniformType};
+use macroquad::miniquad::{
+    self as mq, BufferLayout, BufferSource, BufferType, BufferUsage, Comparison, CullFace,
+    PassAction, Pipeline, PipelineParams, ShaderId, ShaderMeta, UniformBlockLayout, UniformDesc,
+    UniformType, UniformsSource, VertexAttribute, VertexFormat,
+};
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
@@ -10,7 +14,7 @@ use crate::world::{self, Block, Pos, Realm, Region};
 
 pub const VIEW: i32 = 4;
 const REBUILD_MARGIN: i32 = VIEW + 2;
-const QUAD_LIMIT: usize = 2_000;
+const QUAD_LIMIT: usize = (u16::MAX as usize + 1) / 4;
 
 struct Face {
     normal: Pos,
@@ -95,36 +99,117 @@ fn atmosphere(realm: Realm) -> Atmosphere {
     }
 }
 
+#[repr(C)]
+struct TerrainVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+    color: [u8; 4],
+}
+
+#[derive(Default)]
+struct Mesh {
+    vertices: Vec<TerrainVertex>,
+    indices: Vec<u16>,
+}
+
+struct ResidentMesh {
+    vertex: mq::BufferId,
+    index: mq::BufferId,
+    texture: mq::TextureId,
+    indices: i32,
+}
+
+impl ResidentMesh {
+    fn upload(mesh: &Mesh, texture: mq::TextureId) -> Self {
+        // Terrain and HUD share the window's graphics context on the render thread.
+        let gl = unsafe { get_internal_gl() }.quad_context;
+        Self {
+            vertex: gl.new_buffer(
+                BufferType::VertexBuffer,
+                BufferUsage::Immutable,
+                BufferSource::slice(&mesh.vertices),
+            ),
+            index: gl.new_buffer(
+                BufferType::IndexBuffer,
+                BufferUsage::Immutable,
+                BufferSource::slice(&mesh.indices),
+            ),
+            texture,
+            indices: mesh.indices.len() as i32,
+        }
+    }
+
+    fn draw(&self, gl: &mut dyn mq::RenderingBackend) {
+        gl.apply_bindings_from_slice(&[self.vertex], self.index, &[self.texture]);
+        gl.draw(0, self.indices, 1);
+    }
+}
+
+impl Drop for ResidentMesh {
+    fn drop(&mut self) {
+        let gl = unsafe { get_internal_gl() }.quad_context;
+        gl.delete_buffer(self.vertex);
+        gl.delete_buffer(self.index);
+    }
+}
+
+#[repr(C)]
+struct TerrainUniforms {
+    projection: [f32; 16],
+    eye: [f32; 3],
+    fog: [f32; 3],
+    time: f32,
+}
+
 pub struct Renderer {
-    meshes: HashMap<Region, Vec<Mesh>>,
-    chunk_material: Material,
+    meshes: HashMap<Region, Vec<ResidentMesh>>,
+    dirty: HashSet<Region>,
+    chunk_shader: ShaderId,
+    chunk_pipeline: Pipeline,
     sky_material: Material,
     center: Region,
 }
 
 impl Renderer {
     pub fn new() -> Self {
-        let chunk_material = load_material(
-            ShaderSource::Glsl {
-                vertex: CHUNK_VERTEX,
-                fragment: CHUNK_FRAGMENT,
-            },
-            MaterialParams {
-                pipeline_params: PipelineParams {
-                    depth_test: Comparison::LessOrEqual,
-                    depth_write: true,
-                    cull_face: CullFace::Back,
-                    ..Default::default()
+        let gl = unsafe { get_internal_gl() }.quad_context;
+        let chunk_shader = gl
+            .new_shader(
+                mq::ShaderSource::Glsl {
+                    vertex: CHUNK_VERTEX,
+                    fragment: CHUNK_FRAGMENT,
                 },
-                uniforms: vec![
-                    UniformDesc::new("Eye", UniformType::Float3),
-                    UniformDesc::new("Fog", UniformType::Float3),
-                    UniformDesc::new("Time", UniformType::Float1),
-                ],
+                ShaderMeta {
+                    images: vec!["Texture".into()],
+                    uniforms: UniformBlockLayout {
+                        uniforms: vec![
+                            UniformDesc::new("Projection", UniformType::Mat4),
+                            UniformDesc::new("Eye", UniformType::Float3),
+                            UniformDesc::new("Fog", UniformType::Float3),
+                            UniformDesc::new("Time", UniformType::Float1),
+                        ],
+                    },
+                },
+            )
+            .expect("terrain shaders must compile");
+        let chunk_pipeline = gl.new_pipeline(
+            &[BufferLayout {
+                stride: std::mem::size_of::<TerrainVertex>() as i32,
+                ..Default::default()
+            }],
+            &[
+                VertexAttribute::new("position", VertexFormat::Float3),
+                VertexAttribute::new("texcoord", VertexFormat::Float2),
+                VertexAttribute::new("color0", VertexFormat::Byte4),
+            ],
+            chunk_shader,
+            PipelineParams {
+                depth_test: Comparison::LessOrEqual,
+                depth_write: true,
+                cull_face: CullFace::Back,
                 ..Default::default()
             },
-        )
-        .expect("terrain shaders must compile");
+        );
         let sky_material = load_material(
             ShaderSource::Glsl {
                 vertex: SKY_VERTEX,
@@ -145,7 +230,9 @@ impl Renderer {
         .expect("sky shaders must compile");
         Self {
             meshes: HashMap::new(),
-            chunk_material,
+            dirty: HashSet::new(),
+            chunk_shader,
+            chunk_pipeline,
             sky_material,
             center: [0, 0],
         }
@@ -153,17 +240,19 @@ impl Renderer {
 
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.dirty.clear();
     }
 
     pub fn invalidate(&mut self, pos: Pos) {
-        // Both neighbors and diagonal ambient occlusion reference border cells.
-        for dx in [-1, 1] {
-            for dz in [-1, 1] {
-                self.meshes
-                    .remove(&world::region_at([pos[0] + dx, pos[1], pos[2] + dz]));
+        // Keep the previous surface until the edited chunk and its dependent borders rebuild.
+        for dx in [-1, 0, 1] {
+            for dz in [-1, 0, 1] {
+                let region = world::region_at([pos[0] + dx, pos[1], pos[2] + dz]);
+                if self.meshes.contains_key(&region) {
+                    self.dirty.insert(region);
+                }
             }
         }
-        self.meshes.remove(&world::region_at(pos));
     }
 
     pub fn stream(&mut self, terrain: &mut Terrain, atlas: &Atlas, position: Vec3, budget: usize) {
@@ -172,6 +261,7 @@ impl Renderer {
             self.center = center;
             self.meshes
                 .retain(|p, _| region_distance(*p, center) <= VIEW + 1);
+            self.dirty.retain(|p| self.meshes.contains_key(p));
             terrain
                 .chunks
                 .retain(|p, _| region_distance(*p, center) <= REBUILD_MARGIN);
@@ -193,7 +283,7 @@ impl Renderer {
                         continue;
                     }
                     let p = [center[0] + dx, center[1] + dz];
-                    if self.meshes.contains_key(&p) {
+                    if self.meshes.contains_key(&p) && !self.dirty.contains(&p) {
                         continue;
                     }
                     for hx in -1..=1 {
@@ -201,7 +291,16 @@ impl Renderer {
                             terrain.prepare([p[0] + hx, p[1] + hz]);
                         }
                     }
-                    self.meshes.insert(p, build_meshes(terrain, atlas, p));
+                    let texture = atlas.texture.raw_miniquad_id();
+                    let meshes = build_meshes(terrain, atlas, p);
+                    self.meshes.insert(
+                        p,
+                        meshes
+                            .iter()
+                            .map(|mesh| ResidentMesh::upload(mesh, texture))
+                            .collect(),
+                    );
+                    self.dirty.remove(&p);
                     queued += 1;
                 }
             }
@@ -239,7 +338,7 @@ impl Renderer {
         draw_rectangle(0.0, 0.0, screen_width(), screen_height(), WHITE);
         gl_use_default_material();
 
-        set_camera(&Camera3D {
+        let camera = Camera3D {
             position: eye,
             target: eye + direction,
             up: Vec3::Y,
@@ -247,11 +346,17 @@ impl Renderer {
             z_near: 0.055,
             z_far: 160.0,
             ..Default::default()
-        });
-        self.chunk_material.set_uniform("Eye", eye);
-        self.chunk_material.set_uniform("Fog", rgb(a.horizon));
-        self.chunk_material.set_uniform("Time", time);
-        gl_use_material(&self.chunk_material);
+        };
+        set_camera(&camera);
+        let gl = unsafe { get_internal_gl() }.quad_context;
+        gl.begin_default_pass(PassAction::Nothing);
+        gl.apply_pipeline(&self.chunk_pipeline);
+        gl.apply_uniforms(UniformsSource::table(&TerrainUniforms {
+            projection: camera.matrix().to_cols_array(),
+            eye: eye.to_array(),
+            fog: rgb(a.horizon).to_array(),
+            time,
+        }));
         let bearing = vec2(direction.x, direction.z).normalize_or_zero();
         let camera_pos = vec2(eye.x, eye.z);
         for (&p, meshes) in &self.meshes {
@@ -263,11 +368,11 @@ impl Renderer {
                     || direction.y.abs() > 0.8)
             {
                 for mesh in meshes {
-                    draw_mesh(mesh);
+                    mesh.draw(gl);
                 }
             }
         }
-        gl_use_default_material();
+        gl.end_render_pass();
     }
 
     pub fn outline(pos: Pos, time: f32) {
@@ -275,6 +380,15 @@ impl Renderer {
         let mut color = color_u8!(245, 220, 160, 255);
         color.a = 0.64 + 0.23 * (4.0 * time).sin().abs();
         draw_cube_wires(center, Vec3::splat(1.007), color);
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.meshes.clear();
+        let gl = unsafe { get_internal_gl() }.quad_context;
+        gl.delete_pipeline(self.chunk_pipeline);
+        gl.delete_shader(self.chunk_shader);
     }
 }
 
@@ -318,7 +432,7 @@ fn build_meshes(terrain: &Terrain, atlas: &Atlas, region: Region) -> Vec<Mesh> {
     let origin = [region[0] * world::SIDE, 0, region[1] * world::SIDE];
     let cached = Neighborhood::around(terrain, origin);
     let mut meshes = Vec::new();
-    let mut mesh = empty_mesh(atlas);
+    let mut mesh = Mesh::default();
     for y in world::MIN_Y..world::MAX_Y {
         for z in 0..world::SIDE {
             for x in 0..world::SIDE {
@@ -335,14 +449,14 @@ fn build_meshes(terrain: &Terrain, atlas: &Atlas, region: Region) -> Vec<Mesh> {
                     }
                     if mesh.vertices.len() >= 4 * QUAD_LIMIT {
                         meshes.push(mesh);
-                        mesh = empty_mesh(atlas);
+                        mesh = Mesh::default();
                     }
                     let uv = atlas.uv(block, face.normal);
                     let start = add(add(origin, p), face.origin);
                     let fluid = block.is_liquid();
                     let emitting = matches!(
                         block,
-                        Block::Crystal | Block::Lamp | Block::Gate | Block::Ember
+                        Block::Crystal | Block::Lamp | Block::Gate | Block::Anchor | Block::Ember
                     );
                     let flag = if fluid {
                         0.5
@@ -371,14 +485,25 @@ fn build_meshes(terrain: &Terrain, atlas: &Atlas, region: Region) -> Vec<Mesh> {
                         } else {
                             face.light * ao
                         };
-                        mesh.vertices.push(Vertex::new2(
-                            vertex,
-                            uv[n],
-                            Color::new(shade, shade, shade, flag),
-                        ));
+                        mesh.vertices.push(TerrainVertex {
+                            position: vertex.to_array(),
+                            uv: uv[n].to_array(),
+                            color: Color::new(shade, shade, shade, flag).into(),
+                        });
                     }
                     mesh.indices
                         .extend([index, index + 2, index + 1, index, index + 3, index + 2]);
+                    if fluid && face.normal[1] == 1 {
+                        // A submerged camera sees the underside of the same animated surface.
+                        mesh.indices.extend([
+                            index,
+                            index + 1,
+                            index + 2,
+                            index,
+                            index + 2,
+                            index + 3,
+                        ]);
+                    }
                 }
             }
         }
@@ -408,14 +533,6 @@ fn corner_light(a: Block, b: Block, c: Block) -> f32 {
     1.0 - 0.125 * occupancy as f32
 }
 
-fn empty_mesh(atlas: &Atlas) -> Mesh {
-    Mesh {
-        vertices: Vec::new(),
-        indices: Vec::new(),
-        texture: Some(atlas.texture.clone()),
-    }
-}
-
 fn add(a: Pos, b: Pos) -> Pos {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -428,13 +545,12 @@ const CHUNK_VERTEX: &str = r#"#version 100
 attribute vec3 position;
 attribute vec2 texcoord;
 attribute vec4 color0;
-uniform mat4 Model;
 uniform mat4 Projection;
 varying vec3 world;
 varying vec2 tile;
 varying vec4 light;
 void main() {
-    vec4 p = Model * vec4(position, 1.0);
+    vec4 p = vec4(position, 1.0);
     gl_Position = Projection * p;
     world = p.xyz;
     tile = texcoord;

@@ -10,7 +10,9 @@ cargo build --release --locked
 ./target/release/brackenwake --capture .review/survey --encoder ffmpeg
 ```
 
-The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run the keyboard and mouse controls manually as a separate check on input.
+For warmed frame timings, run `./target/release/brackenwake --benchmark .review/frame-times.csv`. It pans a native, fully loaded 1152×720 scene in each realm. Each realm skips 30 warm-up frames and then samples 240. `frame_ms` is the elapsed frame interval with swap throttling requested off. `submit_ms` measures CPU wall time for the draw and command flush, and excludes capture, disk writes, and waiting for the next frame.
+
+The capture opens the native game and uses a fresh expedition. It includes a camera cut from the opening view to a nearby worksite, then gathers a log, builds, crafts and uses a Waypost, visits every realm, returns to the Lowlands, and saves. The Fieldlife capture adds a lake transect with verified breath depletion and recovery. The CSV records each action and the result checked by the replay. The route runs at 20 simulation sample frames per second for recording. Run the keyboard and mouse controls manually as a separate check on input.
 
 | Evidence | Reviewer checks |
 | --- | --- |
@@ -27,5 +29,5 @@ The reference is the stable desktop line, Java Edition 26.3. These official page
 
 - [Java Edition 26.3 release notes and screenshots](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-3)
 - [Official stable-release index](https://feedback.minecraft.net/hc/en-us/sections/360001186971-Release-Changelogs)
-- [Official Nether update reference](https://www.minecraft.net/en-us/article/nether-update-java)
+- [Official Basalt Deltas visual reference](https://www.minecraft.net/en-us/article/around-block--basalt-deltas)
 - [Official End Highlands visual reference](https://www.minecraft.net/en-us/article/around-block--end-highlands)

@@ -5,6 +5,7 @@ Finish and review each playable slice on its own commit. Keep a Git tag and repr
 | Milestone | Playable scope | Evidence |
 | --- | --- | --- |
 | Survey | Three seeded realms, first-person movement and collision, field kit and recipes, construction, two-way Wayposts, persistent expedition. | Capture the complete field route and reproduce the saved return trip. |
+| Fieldlife | Three original animated species with terrain-aware flight, underwater breath, impact damage, heat and shelter. Keep terrain meshes resident on the GPU. | Dated captures, hazard and legacy-save tests, warmed frame timing on the target Mac. |
 | Outpost | Tool tiers, durable harvesting, falls and environmental hazards, work surfaces, larger block and material catalog, shelters and distance landmarks. | Starting-kit route to a functioning shelter, with recovery and save migration scenarios. |
 | Living terrain | Creature behavior and rigs, harvesting and regrowth, daylight and weather, ambient and positional sound, richer formations above and below ground. | Native playback of each model and state, encounter variety across seeds, environment performance. |
 | Workshop | Linked mechanisms, item transport and storage, scheduled block updates, deeper crafting and construction. | Consistent automation through pauses, unloading, and reload, with contention and blocked-output fixtures. |
@@ -17,4 +18,4 @@ Finish and review each playable slice on its own commit. Keep a Git tag and repr
 - Save snapshots include explicit format and terrain generator versions. Keep old content IDs stable and supply tested migrations when upgrading an existing schema or generator.
 - Rendering obtains world data through the simulation and invalidates dependent geometry at chunk edges. The simulation owns collision and interaction. Future worker jobs must reject stale scene revisions after an edit, chunk eviction, or travel.
 - Preserve explicit module ownership during parallel work. Terrain, movement, inventory, presentation, and persistence can be implemented separately when their interfaces are agreed first. Integrate and validate in the version intended for publication.
-- Measure chunk generation, meshing, frame times, memory, and worst-case traversal in release builds. Move jobs off the frame thread and retain GPU chunk buffers where measured results justify it. Separate startup, warmed steady state, travel, and frame capture in results.
+- Measure chunk generation, meshing, frame times, memory, and worst-case traversal in release builds. Retain GPU chunk buffers, then move terrain jobs off the frame thread where measured results justify it. Separate startup, warmed steady state, travel, and frame capture in results.

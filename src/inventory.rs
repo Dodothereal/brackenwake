@@ -149,13 +149,16 @@ impl Inventory {
                 .iter()
                 .chain(std::iter::once(&self.cursor))
                 .flatten()
-                .all(|stack| stack.block != Block::Air && (1..=MAX_STACK).contains(&stack.count))
+                .all(|stack| {
+                    !matches!(stack.block, Block::Air | Block::Anchor)
+                        && (1..=MAX_STACK).contains(&stack.count)
+                })
     }
 
     fn crafted_slots(&self, recipe: &Recipe) -> Option<[Option<Stack>; SLOTS]> {
         let mut slots = self.slots;
         for &(block, mut count) in recipe.inputs {
-            if block == Block::Air || count == 0 {
+            if matches!(block, Block::Air | Block::Anchor) || count == 0 {
                 return None;
             }
             // Drain the smallest stacks first to free as many slots as possible.
@@ -185,7 +188,7 @@ fn stack_with_count(block: Block, count: u16) -> Option<Stack> {
 }
 
 fn insert_into(slots: &mut [Option<Stack>], block: Block, mut remaining: u16) -> u16 {
-    if block == Block::Air || remaining == 0 {
+    if matches!(block, Block::Air | Block::Anchor) || remaining == 0 {
         return remaining;
     }
 

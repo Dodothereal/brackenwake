@@ -1,10 +1,12 @@
 mod art;
+mod fauna;
 mod inventory;
 mod player;
 mod render;
 mod review;
 mod session;
 mod ui;
+mod vitals;
 mod world;
 
 use std::fs;
@@ -14,11 +16,13 @@ use macroquad::Window;
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
+use crate::fauna::Fauna;
 use crate::inventory::BELT;
 use crate::player::{Hit, Movement, raycast};
 use crate::render::Renderer;
 use crate::session::{DEFAULT_SEED, Expedition};
 use crate::ui::Hud;
+use crate::vitals::{Exposure, VitalEvent};
 use crate::world::{Block, Realm};
 
 const SIM_STEP: f32 = 1.0 / 120.0;
@@ -30,6 +34,7 @@ const HELP: &str = "Brackenwake
   --save PATH            Read and write this expedition (default: saves/trail.json)
   --capture DIRECTORY    Record the reproducible review route in a fresh expedition
   --encoder FFMPEG       Encode the capture route to H.264 video using this executable
+  --benchmark PATH      Write frametimes for 720 warmed frames across the three realms
   --help                 Print these arguments";
 
 struct Options {
@@ -37,6 +42,7 @@ struct Options {
     save: PathBuf,
     capture: Option<PathBuf>,
     encoder: Option<PathBuf>,
+    benchmark: Option<PathBuf>,
 }
 
 fn options() -> Result<Option<Options>, String> {
@@ -46,6 +52,7 @@ fn options() -> Result<Option<Options>, String> {
         save: "saves/trail.json".into(),
         capture: None,
         encoder: None,
+        benchmark: None,
     };
     while let Some(flag) = args.next() {
         let Some(flag) = flag.to_str() else {
@@ -66,11 +73,15 @@ fn options() -> Result<Option<Options>, String> {
             "--save" => options.save = value()?.into(),
             "--capture" => options.capture = Some(value()?.into()),
             "--encoder" => options.encoder = Some(value()?.into()),
+            "--benchmark" => options.benchmark = Some(value()?.into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     if options.capture.is_none() && options.encoder.is_some() {
         return Err("--encoder requires --capture".into());
+    }
+    if options.capture.is_some() && options.benchmark.is_some() {
+        return Err("--capture and --benchmark are distinct runs".into());
     }
     Ok(Some(options))
 }
@@ -88,10 +99,8 @@ fn main() {
         }
     };
 
-    let save_guard = options
-        .capture
-        .is_none()
-        .then(|| Expedition::lock(&options.save));
+    let automated = options.capture.is_some() || options.benchmark.is_some();
+    let save_guard = (!automated).then(|| Expedition::lock(&options.save));
     let save_guard = match save_guard.transpose() {
         Ok(lock) => lock,
         Err(error) => {
@@ -123,9 +132,9 @@ fn main() {
         window_width: GAME_WIDTH,
         window_height: GAME_HEIGHT,
         high_dpi: false,
-        window_resizable: options.capture.is_none(),
+        window_resizable: !automated,
         platform: macroquad::miniquad::conf::Platform {
-            swap_interval: options.capture.as_ref().map(|_| 0),
+            swap_interval: automated.then_some(0),
             ..Default::default()
         },
         ..Default::default()
@@ -156,7 +165,15 @@ async fn run(game: Expedition, settings: Options) {
         }
         return;
     }
+    if let Some(path) = settings.benchmark {
+        if let Err(error) = review::benchmark(&mut state, &atlas, &path).await {
+            eprintln!("Benchmark failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let path = settings.save;
+    state.stream(&atlas, 13);
     prevent_quit();
     show_mouse(true);
     let mut elapsed = 0.0;
@@ -247,6 +264,7 @@ async fn run(game: Expedition, settings: Options) {
                     ..input
                 },
                 SIM_STEP,
+                elapsed,
             );
             pending_jump = false;
             accumulator -= SIM_STEP;
@@ -259,9 +277,8 @@ async fn run(game: Expedition, settings: Options) {
             if is_mouse_button_pressed(MouseButton::Right) {
                 state.interact(true, elapsed);
             }
-            if is_key_pressed(KeyCode::R) {
-                state.travel(elapsed, input.sprint);
-                state.stream(&atlas, 9);
+            if is_key_pressed(KeyCode::R) && state.travel(elapsed, input.sprint) {
+                state.stream(&atlas, 13);
             }
         }
 
@@ -357,6 +374,8 @@ struct Live {
     travel_flash: f32,
     stride: f32,
     chips: Vec<Chip>,
+    fauna: Fauna,
+    hurt: f32,
 }
 
 impl Live {
@@ -369,6 +388,8 @@ impl Live {
             travel_flash: 0.0,
             stride: 0.0,
             chips: Vec::new(),
+            fauna: Fauna::new(),
+            hurt: 0.0,
         }
     }
 
@@ -385,13 +406,24 @@ impl Live {
         );
     }
 
-    fn tick(&mut self, input: Movement, dt: f32) {
+    fn tick(&mut self, input: Movement, dt: f32, time: f32) {
         let terrain = &self.game.terrain;
+        let y_speed = self.game.player.velocity.y;
         self.game.player.tick(dt, input, |p| terrain.sample(p));
         self.game.player.position.y = self.game.player.position.y.min(world::MAX_Y as f32 + 96.0);
+        let exposure = self.exposure(y_speed);
         if self.game.player.position.y < world::MIN_Y as f32 - 21.0 {
-            self.game.recover();
+            self.recover(time);
+        } else if let Some(event) = self.game.vitals.tick(dt, exposure) {
+            self.hurt = 1.0;
+            match event {
+                VitalEvent::Impact => self.notify("Hard landing / rest under shelter", time),
+                VitalEvent::Cinders => self.notify("Cinders / move off the seam", time),
+                VitalEvent::Drowning => self.notify("Air depleted / swim upward", time),
+                VitalEvent::Exhausted => self.recover(time),
+            }
         }
+        self.hurt = (self.hurt - 2.2 * dt).max(0.0);
         let horizontal_speed = self.game.player.velocity.xz().length();
         self.stride += dt * horizontal_speed * 2.7;
         self.swing = (self.swing - dt * 3.8).max(0.0);
@@ -402,6 +434,41 @@ impl Live {
             chip.center += chip.velocity * dt;
         }
         self.chips.retain(|c| c.age < 0.5);
+    }
+
+    fn recover(&mut self, time: f32) {
+        self.game.recover();
+        self.hurt = 0.0;
+        self.travel_flash = 0.76;
+        self.notify("Recovered at the realm's survey camp", time);
+    }
+
+    fn exposure(&self, y_speed: f32) -> Exposure {
+        let player = &self.game.player;
+        if player.flying {
+            return Exposure {
+                flying: true,
+                ..Exposure::default()
+            };
+        }
+        let terrain = &self.game.terrain;
+        let [x, y, z] = player.eye().floor().as_ivec3().to_array();
+        let foot = (player.position.y - 0.03).floor() as i32;
+        let scorching = terrain.realm == Realm::Cinderdeep
+            && [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+                .into_iter()
+                .any(|(dx, dz)| terrain.sample([x + dx, foot, z + dz]) == Block::Ember);
+        let sheltered = player.grounded
+            && self.game.vitals.health() < 1.0
+            && (y + 1..=y + 6).any(|above| terrain.sample([x, above, z]).opaque());
+        Exposure {
+            grounded: player.grounded,
+            airborne_vertical_speed: y_speed,
+            underwater: terrain.sample([x, y, z]).is_liquid(),
+            scorching,
+            sheltered,
+            flying: false,
+        }
     }
 
     fn hit(&self) -> Option<Hit> {
@@ -465,7 +532,7 @@ impl Live {
     fn travel(&mut self, time: f32, reverse: bool) -> bool {
         if self
             .hit()
-            .is_none_or(|hit| self.game.terrain.sample(hit.block) != Block::Gate)
+            .is_none_or(|hit| !self.game.terrain.sample(hit.block).is_waypost())
         {
             self.notify("Aim at a Waypost to travel", time);
             return false;
@@ -483,6 +550,7 @@ impl Live {
         self.game.travel(realm);
         self.renderer.clear();
         self.chips.clear();
+        self.fauna.clear();
         self.travel_flash = 1.0;
         self.notify(format!("Reached {}", realm.name()), time);
     }
@@ -497,6 +565,9 @@ impl Live {
         let realm = self.game.terrain.realm;
         let hit = if focus { self.hit() } else { None };
         self.renderer.draw(&self.game.player, realm, now, bob);
+        self.fauna
+            .tick(now, self.game.player.position, &self.game.terrain);
+        self.fauna.draw(now);
         if let Some(hit) = hit {
             Renderer::outline(hit.block, now);
         }
@@ -505,6 +576,25 @@ impl Live {
             draw_cube(chip.center, Vec3::splat(size), None, chip.color);
         }
         set_default_camera();
+        let eye = self.game.player.eye().floor().as_ivec3().to_array();
+        if self.game.terrain.sample(eye).is_liquid() {
+            draw_rectangle(
+                0.0,
+                0.0,
+                screen_width(),
+                screen_height(),
+                Color::new(0.018, 0.24, 0.34, 0.43),
+            );
+        }
+        if self.hurt > 0.0 {
+            draw_rectangle(
+                0.0,
+                0.0,
+                screen_width(),
+                screen_height(),
+                Color::new(0.68, 0.19, 0.16, 0.26 * self.hurt),
+            );
+        }
         if self.travel_flash > 0.0 {
             let fade = self.travel_flash.powi(3) * 0.73;
             draw_rectangle(
@@ -533,6 +623,8 @@ impl Live {
                     .map(|(message, _)| message.as_str()),
                 flying: player.flying,
                 fps: metrics.then(get_fps),
+                health: self.game.vitals.health(),
+                breath: self.game.vitals.breath(),
             },
             &self.game.inventory,
             atlas,
@@ -553,7 +645,7 @@ impl Live {
             draw_text(
                 &text,
                 screen_width() - w - 24.0,
-                78.0,
+                131.0,
                 15.0,
                 color_u8!(247, 235, 206, 255),
             );
@@ -569,8 +661,8 @@ impl Live {
         };
         let unit = (screen_height() / 720.0).min(1.3);
         let swing = (self.swing * std::f32::consts::PI).sin();
-        let shoulder = vec2(screen_width() * 0.86, screen_height() + 10.0 * unit);
-        let grip = shoulder + vec2(-26.0 - 92.0 * swing, -47.0 - 89.0 * swing + bob * 75.0) * unit;
+        let shoulder = vec2(screen_width() * 0.86, screen_height() - 13.0 * unit);
+        let grip = shoulder + vec2(-26.0 - 92.0 * swing, -127.0 - 89.0 * swing + bob * 75.0) * unit;
         let end = shoulder + vec2(41.0, 4.0) * unit;
         let wrist = grip + vec2(2.0, 19.0) * unit;
         draw_triangle(
@@ -593,6 +685,47 @@ impl Live {
             4.0 * unit,
             color_u8!(193, 148, 87, 255),
         );
-        atlas.icon(stack.block, grip, 74.0 * unit);
+        held_block(atlas, stack.block, grip, unit, swing);
     }
+}
+
+fn held_block(atlas: &Atlas, block: Block, grip: Vec2, unit: f32, swing: f32) {
+    // A small isometric projection gives the held material volume at any window size.
+    let rotation = Mat2::from_angle(-0.15 - swing * 0.63);
+    let at = |x, y| (grip + rotation * vec2(x, y) * unit).extend(0.0);
+    let parts = [
+        (
+            [at(-30., -11.), at(0., 4.), at(0., 39.), at(-30., 23.)],
+            [0, 0, -1],
+            0.79,
+        ),
+        (
+            [at(0., 4.), at(29., -13.), at(29., 21.), at(0., 39.)],
+            [1, 0, 0],
+            0.60,
+        ),
+        (
+            [at(0., -26.), at(29., -13.), at(0., 4.), at(-30., -11.)],
+            [0, 1, 0],
+            1.0,
+        ),
+    ];
+    let mut mesh = Mesh {
+        vertices: Vec::with_capacity(12),
+        indices: Vec::with_capacity(18),
+        texture: Some(atlas.texture.clone()),
+    };
+    for (corners, normal, shade) in parts {
+        let start = mesh.vertices.len() as u16;
+        let uv = atlas.uv(block, normal);
+        mesh.vertices.extend(
+            corners
+                .into_iter()
+                .zip(uv)
+                .map(|(point, uv)| Vertex::new2(point, uv, Color::new(shade, shade, shade, 1.0))),
+        );
+        mesh.indices
+            .extend([start, start + 1, start + 2, start, start + 2, start + 3]);
+    }
+    draw_mesh(&mesh);
 }
