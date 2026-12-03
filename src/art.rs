@@ -1,10 +1,12 @@
 use crate::world::Block;
 use macroquad::prelude::*;
 
+mod field_kit;
+
 const TILE: usize = 32;
 const GUTTER: usize = 2;
 const CELL: usize = TILE + GUTTER * 2;
-const COLUMNS: usize = 8;
+const LEGACY_COLUMNS: usize = 8;
 const GRASS_SIDE: usize = Block::Trestle as usize + 1;
 const LOG_END: usize = GRASS_SIDE + 1;
 const WATER_SIDE: usize = LOG_END + 1;
@@ -18,11 +20,18 @@ const KILN_SIDE: usize = RUNWAY_CAP + 1;
 const KILN_CAP: usize = KILN_SIDE + 1;
 const GLAZE: usize = KILN_CAP + 1;
 const CINDER_BRICK: usize = GLAZE + 1;
-// Double each legacy texel horizontally to keep its UVs and nearest sampling.
-// The six Workshop tiles fit two to a cell in the three unused legacy cells.
-const WIDTH: usize = COLUMNS * CELL * 2;
-const HEIGHT: usize = RUNWAY_SIDE.div_ceil(COLUMNS) * CELL;
-const _: () = assert!((RUNWAY_SIDE + CINDER_BRICK + 1) * CELL * CELL <= WIDTH * HEIGHT);
+const REED_MAT: usize = CINDER_BRICK + 1;
+const RIFT_PAVER: usize = REED_MAT + 1;
+const CHALK_MOSAIC: usize = RIFT_PAVER + 1;
+const MARBLED_BRICK: usize = CHALK_MOSAIC + 1;
+const COPPER_FACET: usize = MARBLED_BRICK + 1;
+// Workshop faces use the six remaining single-width slots among the legacy
+// faces. A strip on the right fits Field Kit in two columns across four rows.
+const PACKED_COLUMNS: usize = LEGACY_COLUMNS * 2;
+const ROWS: usize = RUNWAY_SIDE.div_ceil(LEGACY_COLUMNS);
+const FIELD_KIT_COLUMNS: usize = (COPPER_FACET - CINDER_BRICK).div_ceil(ROWS);
+const WIDTH: usize = (PACKED_COLUMNS + FIELD_KIT_COLUMNS) * CELL;
+const HEIGHT: usize = ROWS * CELL;
 
 pub struct Atlas {
     pub texture: Texture2D,
@@ -108,6 +117,11 @@ fn base_tile(block: Block) -> usize {
         Block::Kiln => KILN_SIDE,
         Block::Glaze => GLAZE,
         Block::CinderBrick => CINDER_BRICK,
+        Block::ReedMat => REED_MAT,
+        Block::RiftPaver => RIFT_PAVER,
+        Block::ChalkMosaic => CHALK_MOSAIC,
+        Block::MarbledBrick => MARBLED_BRICK,
+        Block::CopperFacet => COPPER_FACET,
         _ => block as usize,
     }
 }
@@ -119,16 +133,22 @@ struct TileRegion {
 }
 
 fn tile_region(tile: usize) -> TileRegion {
-    let (slot, stride) = if tile < RUNWAY_SIDE {
-        (tile, 2)
+    let (column, row, stride) = if tile < RUNWAY_SIDE {
+        (tile % LEGACY_COLUMNS * 2, tile / LEGACY_COLUMNS, 2)
+    } else if tile < REED_MAT {
+        let slot = tile + RUNWAY_SIDE;
+        (slot % PACKED_COLUMNS, slot / PACKED_COLUMNS, 1)
     } else {
-        (tile + RUNWAY_SIDE, 1)
+        let slot = tile - REED_MAT;
+        (
+            PACKED_COLUMNS + slot % FIELD_KIT_COLUMNS,
+            slot / FIELD_KIT_COLUMNS,
+            1,
+        )
     };
-    let cell_width = CELL * stride;
-    let columns = WIDTH / cell_width;
     TileRegion {
-        x: slot % columns * cell_width + GUTTER * stride,
-        y: slot / columns * CELL + GUTTER,
+        x: column * CELL + GUTTER * stride,
+        y: row * CELL + GUTTER,
         stride,
     }
 }
@@ -165,6 +185,11 @@ fn paint_atlas() -> Vec<u8> {
             Block::Kiln => kiln_shell(false),
             Block::Glaze => blue_glaze(),
             Block::CinderBrick => cinder_brick(),
+            Block::ReedMat => field_kit::reed_mat(),
+            Block::RiftPaver => field_kit::rift_paver(),
+            Block::ChalkMosaic => field_kit::chalk_mosaic(),
+            Block::MarbledBrick => field_kit::marbled_brick(),
+            Block::CopperFacet => field_kit::copper_facet(),
         };
         write_tile(&mut pixels, base_tile(block), &face);
     }
@@ -192,6 +217,90 @@ fn write_tile(pixels: &mut [u8], tile: usize, face: &Tile) {
             let offset = ((origin_y + y) * WIDTH + origin_x + x) * 4;
             pixels[offset..offset + 3].copy_from_slice(&face.pigment[py][px]);
             pixels[offset + 3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texel(pixels: &[u8], x: usize, y: usize) -> &[u8] {
+        let offset = (y * WIDTH + x) * 4;
+        &pixels[offset..offset + 4]
+    }
+
+    #[test]
+    fn atlas_cells_are_disjoint_and_gutters_repeat_edge_texels() {
+        let pixels = paint_atlas();
+        let mut occupied = vec![false; WIDTH * HEIGHT];
+        let slots: std::collections::BTreeSet<_> = Block::ALL
+            .into_iter()
+            .flat_map(|block| [-1, 0, 1].map(|normal_y| face_tile(block, normal_y)))
+            .collect();
+        assert!(slots.into_iter().eq(0..=COPPER_FACET));
+
+        let white = Atlas::solid_uv() * vec2(WIDTH as f32, HEIGHT as f32);
+        assert_eq!(texel(&pixels, white.x as usize, white.y as usize), [255; 4]);
+        for tile in 0..=COPPER_FACET {
+            let TileRegion { x, y, stride } = tile_region(tile);
+            let cell_x = x - GUTTER * stride..x + (TILE + GUTTER) * stride;
+            let cell_y = y - GUTTER..y + TILE + GUTTER;
+            assert!(cell_x.end <= WIDTH && cell_y.end <= HEIGHT);
+            for py in cell_y {
+                for px in cell_x.clone() {
+                    assert!(!std::mem::replace(&mut occupied[py * WIDTH + px], true));
+                    if tile != Block::Air as usize {
+                        let source_x = px.clamp(x, x + TILE * stride - 1);
+                        let source_y = py.clamp(y, y + TILE - 1);
+                        let actual = texel(&pixels, px, py);
+                        assert_eq!(actual[3], 255);
+                        assert_eq!(actual, texel(&pixels, source_x, source_y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn building_face_uvs_sample_the_painted_icon_texels() {
+        let pixels = paint_atlas();
+        let size = vec2(WIDTH as f32, HEIGHT as f32);
+        for (block, face) in [
+            (Block::ReedMat, field_kit::reed_mat()),
+            (Block::RiftPaver, field_kit::rift_paver()),
+            (Block::ChalkMosaic, field_kit::chalk_mosaic()),
+            (Block::MarbledBrick, field_kit::marbled_brick()),
+            (Block::CopperFacet, field_kit::copper_facet()),
+        ] {
+            let TileRegion { x, y, stride } = tile_region(face_tile(block, 0));
+            assert_eq!(stride, 1);
+            let corner = vec2(x as f32, y as f32);
+            let edge = TILE as f32;
+            let offsets = [
+                Vec2::ZERO,
+                vec2(edge, 0.),
+                Vec2::splat(edge),
+                vec2(0., edge),
+            ];
+            let uv = Atlas::face_uv(block, [1, 0, 0]);
+            for normal in [[0, 1, 0], [0, -1, 0]] {
+                assert_eq!(uv, Atlas::face_uv(block, normal));
+            }
+            for (p, offset) in uv.into_iter().zip(offsets) {
+                assert!((p * size - corner - offset).length() < 0.001);
+            }
+
+            // Terrain vertices carry fixed-point UVs. Sample every texel center
+            // through that representation and compare against the face artwork.
+            let packed = uv.map(|p| (p * 32767.0).round() / 32767.0);
+            for (py, row) in face.pigment.iter().enumerate() {
+                for (px, ink) in row.iter().enumerate() {
+                    let t = (vec2(px as f32, py as f32) + Vec2::splat(0.5)) / TILE as f32;
+                    let p = (packed[0] + (packed[2] - packed[0]) * t) * size;
+                    assert_eq!(&texel(&pixels, p.x as usize, p.y as usize)[..3], ink);
+                }
+            }
         }
     }
 }

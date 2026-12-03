@@ -60,10 +60,15 @@ pub enum Block {
     Kiln = 23,
     Glaze = 24,
     CinderBrick = 25,
+    ReedMat = 26,
+    RiftPaver = 27,
+    ChalkMosaic = 28,
+    MarbledBrick = 29,
+    CopperFacet = 30,
 }
 
 impl Block {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::Air,
         Self::Grass,
         Self::Dirt,
@@ -90,6 +95,11 @@ impl Block {
         Self::Kiln,
         Self::Glaze,
         Self::CinderBrick,
+        Self::ReedMat,
+        Self::RiftPaver,
+        Self::ChalkMosaic,
+        Self::MarbledBrick,
+        Self::CopperFacet,
     ];
 
     pub fn name(self) -> &'static str {
@@ -120,6 +130,11 @@ impl Block {
             Self::Kiln => "Draft Kiln",
             Self::Glaze => "Blue Glaze",
             Self::CinderBrick => "Cinder Brick",
+            Self::ReedMat => "Reed Mat",
+            Self::RiftPaver => "Rift Paver",
+            Self::ChalkMosaic => "Chalk Mosaic",
+            Self::MarbledBrick => "Marbled Brick",
+            Self::CopperFacet => "Copper Facet",
         }
     }
 
@@ -876,6 +891,27 @@ fn generate_skyreach(seed: u64, origin: Point, chunk: &mut Chunk, legacy: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_kit_blocks_append_to_the_save_order_as_full_building_blocks() {
+        for (id, block) in Block::ALL.into_iter().enumerate() {
+            assert_eq!(block as usize, id);
+        }
+        for (block, id, name) in [
+            (ReedMat, 26, "Reed Mat"),
+            (RiftPaver, 27, "Rift Paver"),
+            (ChalkMosaic, 28, "Chalk Mosaic"),
+            (MarbledBrick, 29, "Marbled Brick"),
+            (CopperFacet, 30, "Copper Facet"),
+        ] {
+            assert_eq!(block as u8, id);
+            assert_eq!(block.name(), name);
+            assert!(block.opaque() && block.selectable() && !block.is_waypost());
+            let saved = serde_json::to_string(&block).unwrap();
+            assert_eq!(saved, format!("\"{block:?}\""));
+            assert_eq!(serde_json::from_str::<Block>(&saved).unwrap(), block);
+        }
+    }
 
     #[test]
     fn spawn_has_support_headroom_and_a_landmark_in_every_realm() {
