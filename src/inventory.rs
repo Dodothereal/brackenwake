@@ -423,6 +423,10 @@ impl Inventory {
     }
 }
 
+pub(crate) fn can_spread_into(held: Stack, target: Option<Stack>) -> bool {
+    target.is_none_or(|stack| stack.block == held.block && stack.count < MAX_STACK)
+}
+
 pub(crate) fn spread_stack<const N: usize>(
     slots: &mut [Option<Stack>; N],
     cursor: &mut Option<Stack>,
@@ -438,7 +442,7 @@ pub(crate) fn spread_stack<const N: usize>(
     for index in visited {
         if let Some(target) = slots.get(index)
             && !used[index]
-            && target.is_none_or(|stack| stack.block == held.block && stack.count < MAX_STACK)
+            && can_spread_into(held, *target)
         {
             targets[count] = index;
             used[index] = true;

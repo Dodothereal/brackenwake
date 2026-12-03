@@ -66,6 +66,7 @@ thread_local! {
     static PANEL: Cell<Option<Panel>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
     static PICKUP: Cell<Option<(usize, f64)>> = const { Cell::new(None) };
+    static REJECTION: Cell<Option<(&'static str, f64)>> = const { Cell::new(None) };
 }
 
 /// A pending gesture belongs to the panel where it began, including fixture identity.
@@ -73,7 +74,19 @@ pub fn activate(panel: Option<Panel>) {
     if PANEL.replace(panel) != panel {
         DRAG.set(None);
         PICKUP.set(None);
+        REJECTION.set(None);
     }
+}
+
+pub fn reject(reason: &'static str) {
+    REJECTION.set(Some((reason, get_time() + 2.4)));
+}
+
+pub fn rejection() -> Option<&'static str> {
+    REJECTION
+        .get()
+        .filter(|&(_, end)| get_time() < end)
+        .map(|(reason, _)| reason)
 }
 
 pub fn visited(pocket: usize) -> bool {
@@ -108,6 +121,7 @@ pub fn action(hovered: Option<(usize, bool)>, holding: bool, belt: Option<usize>
     }
     if let Some(slot) = belt {
         PICKUP.set(None);
+        REJECTION.set(None);
         return Action::Belt { pocket, slot };
     }
     let button = [MouseButton::Left, MouseButton::Right]
@@ -116,6 +130,7 @@ pub fn action(hovered: Option<(usize, bool)>, holding: bool, belt: Option<usize>
     let Some(button) = button else {
         return Action::None;
     };
+    REJECTION.set(None);
     let recent = PICKUP.take();
     let Some((pocket, occupied)) = hovered.filter(|&(index, _)| index < POCKET_CAPACITY) else {
         return Action::None;

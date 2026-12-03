@@ -323,7 +323,7 @@ impl Machine {
         }
     }
 
-    fn accepts(&self, slot: Slot, block: Block) -> bool {
+    pub(crate) fn accepts(&self, slot: Slot, block: Block) -> bool {
         match (self.kind, slot) {
             (MachineKind::Runway, Slot::Output) => self.filter.is_none_or(|filter| block == filter),
             (MachineKind::Kiln, Slot::Fuel) => is_fuel(block),

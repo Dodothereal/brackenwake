@@ -1,7 +1,7 @@
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
-use crate::inventory::{BELT, Inventory, SLOTS, Stack};
+use crate::inventory::{BELT, Inventory, SLOTS, Stack, can_spread_into};
 use crate::stock_ui::{self, Action};
 use crate::storage::{CACHE_SLOTS, Cache};
 
@@ -229,14 +229,20 @@ pub fn draw(kit: &mut Inventory, cache: &mut Cache, atlas: &Atlas) {
     );
     draw_frame(c, kit, cache);
     for pocket in pockets {
+        let stack = pocket.stack(kit, cache);
+        let visited = stock_ui::visited(pocket.index());
+        let blocked = visited && kit.cursor.is_some_and(|held| !can_spread_into(held, stack));
         draw_pocket(
             c,
             atlas,
             pocket,
-            pocket.stack(kit, cache),
+            stack,
             pocket == Pocket::Kit(kit.selected),
-            hovered == Some(pocket) || stock_ui::visited(pocket.index()),
+            !blocked && (hovered == Some(pocket) || visited),
         );
+        if blocked {
+            c.outline(pocket.rect(), AMBER);
+        }
     }
     draw_readout(c, kit, cache, hovered, shift);
     if let Some(stack) = kit.cursor {

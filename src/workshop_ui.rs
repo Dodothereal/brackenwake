@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
-use crate::inventory::{BELT, Inventory, SLOTS, Stack, valid_stack};
+use crate::inventory::{BELT, Inventory, SLOTS, Stack, can_spread_into, valid_stack};
 use crate::stock_ui::{self, Action};
 use crate::workshop::{FIRINGS, Facing, Firing, Machine, MachineKind, RunwaySupply, Slot};
 use crate::world::Block;
@@ -207,6 +207,32 @@ impl Pocket {
         }
     }
 
+    fn rejection(self, machine: &Machine, block: Block, belt_swap: bool) -> Option<&'static str> {
+        let slot = match self {
+            Self::Stock(_) => return None,
+            Self::Cargo => Slot::Output,
+            Self::Payload(slot) => slot,
+        };
+        if machine.accepts(slot, block) {
+            return None;
+        }
+        Some(match self {
+            Self::Cargo => "Cargo must match the runway filter",
+            Self::Payload(Slot::Feed) => "Feed requires a material with a firing recipe",
+            Self::Payload(Slot::Fuel) => "Fuel accepts Log, Boards or Ember",
+            Self::Payload(Slot::Output) if belt_swap => "Use an empty belt pocket to take output",
+            _ => "Output only allows withdrawals",
+        })
+    }
+
+    fn drag_rejection(self, machine: &Machine, kit: &Inventory) -> Option<&'static str> {
+        let held = kit.cursor.filter(|_| stock_ui::visited(self.index()))?;
+        self.rejection(machine, held.block, false).or_else(|| {
+            (!can_spread_into(held, self.stack(machine, kit)))
+                .then_some("Spread needs an empty pocket or a matching stack with room")
+        })
+    }
+
     fn click(self, machine: &mut Machine, kit: &mut Inventory, shift: bool, split: bool) {
         match (self, shift) {
             (Self::Stock(index), false) => kit.click(index, split),
@@ -308,7 +334,11 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
     draw_settings(c, pointer, machine, kit, atlas, kiln);
     for pocket in pockets(machine.kind) {
         let over = hovered == Some(pocket) || stock_ui::visited(pocket.index());
-        draw_pocket(c, atlas, machine, kit, pocket, over);
+        let blocked = pocket.drag_rejection(machine, kit).is_some();
+        draw_pocket(c, atlas, machine, kit, pocket, over && !blocked);
+        if blocked {
+            c.outline(pocket.rect(), AMBER);
+        }
     }
     draw_readout(c, atlas, hovered, machine, kit, shift);
     if let Some(stack) = kit.cursor {
@@ -318,7 +348,14 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
     match action {
         Action::Click { pocket, split } => {
             if let Some(target) = hovered.filter(|target| target.index() == pocket) {
-                target.click(machine, kit, false, split);
+                if let Some(reason) = kit
+                    .cursor
+                    .and_then(|held| target.rejection(machine, held.block, false))
+                {
+                    stock_ui::reject(reason);
+                } else {
+                    target.click(machine, kit, false, split);
+                }
             }
         }
         Action::Transfer(pocket) => {
@@ -334,8 +371,13 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
             pocket: Some(pocket),
             slot,
         } => {
-            if let Some(payload) = Slot::from_pocket(pocket) {
-                machine.swap_with_belt(kit, payload, slot);
+            if let Some(payload) = Slot::from_pocket(pocket)
+                && !machine.swap_with_belt(kit, payload, slot)
+                && let Some(reason) = hovered
+                    .zip(kit.slots[slot])
+                    .and_then(|(target, stack)| target.rejection(machine, stack.block, true))
+            {
+                stock_ui::reject(reason);
             }
         }
         Action::Belt { pocket: None, slot } => kit.selected = slot,
@@ -779,12 +821,6 @@ fn draw_readout(
         Some(Pocket::Cargo) => {
             let hint = if shift {
                 "Take to field kit"
-            } else if kit
-                .cursor
-                .zip(machine.filter)
-                .is_some_and(|(held, filter)| held.block != filter)
-            {
-                "Held block does not match the filter"
             } else {
                 "Machine intake at rear or sides. Cache intake at rear."
             };
@@ -792,21 +828,7 @@ fn draw_readout(
         }
         Some(Pocket::Payload(slot)) => {
             let (label, hint) = match slot {
-                Slot::Feed
-                    if kit.cursor.is_some_and(|held| {
-                        !FIRINGS.iter().any(|recipe| recipe.input == held.block)
-                    }) =>
-                {
-                    ("FEED", "Held block has no firing recipe")
-                }
                 Slot::Feed => ("FEED", "Firing materials only"),
-                Slot::Fuel
-                    if kit
-                        .cursor
-                        .is_some_and(|held| !KILN_FUELS.contains(&held.block)) =>
-                {
-                    ("FUEL", "Use Log, Boards or Ember")
-                }
                 Slot::Fuel => ("FUEL", "One fuel block per batch"),
                 Slot::Output => ("OUTPUT", "Take only"),
             };
@@ -818,6 +840,14 @@ fn draw_readout(
         }
         None => ("SELECTED".to_owned(), "Empty belt slot", ""),
     };
+    let blocked = hovered
+        .and_then(|pocket| pocket.drag_rejection(machine, kit))
+        .or_else(stock_ui::rejection)
+        .or_else(|| {
+            hovered
+                .zip(kit.cursor)
+                .and_then(|(pocket, held)| pocket.rejection(machine, held.block, false))
+        });
     let stack = hovered.map_or_else(|| kit.selected(), |pocket| pocket.stack(machine, kit));
     c.plate(INSPECT, WELL, RULE);
     c.text(
@@ -835,7 +865,11 @@ fn draw_readout(
     } else {
         c.text(empty, 137.0, 464.0, 19, MUTED);
     }
-    c.right(help, 765.0, 463.0, 16, MUTED);
+    if let Some(reason) = blocked {
+        c.right(reason, 765.0, 463.0, 16, AMBER);
+    } else {
+        c.right(help, 765.0, 463.0, 16, MUTED);
+    }
 }
 
 fn draw_held(
