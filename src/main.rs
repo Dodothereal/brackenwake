@@ -27,7 +27,7 @@ use macroquad::Window;
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
-use crate::equipment::Mining;
+use crate::equipment::{Mining, ToolKind};
 use crate::fauna::Fauna;
 use crate::ground_fauna::GroundFauna;
 use crate::inventory::BELT;
@@ -41,6 +41,7 @@ use crate::world::{Block, Pos, Realm};
 
 const SIM_HZ: u64 = 120;
 const SIM_STEP: f32 = 1.0 / SIM_HZ as f32;
+const DEPARTURE_SECONDS: f32 = 0.22;
 const REACH: f32 = 6.0;
 const WORKSHOP_DETAIL_LIMIT: usize = 72;
 const GAME_WIDTH: i32 = 1152;
@@ -347,7 +348,7 @@ async fn run(game: Expedition, settings: Options) {
             metrics = !metrics;
         }
 
-        if focused && !just_focused {
+        if focused && !just_focused && state.departure.is_none() {
             let pixels = mouse_delta_position() * -0.5 * vec2(screen_width(), screen_height());
             state.game.player.look(pixels * 0.0025);
             pending_jump |= is_key_pressed(KeyCode::Space);
@@ -369,7 +370,7 @@ async fn run(game: Expedition, settings: Options) {
             select_belt(&mut state.game);
         }
 
-        let input = if focused {
+        let input = if focused && state.departure.is_none() {
             Movement {
                 forward: axis(KeyCode::W, KeyCode::S),
                 right: axis(KeyCode::D, KeyCode::A),
@@ -395,7 +396,7 @@ async fn run(game: Expedition, settings: Options) {
             accumulator -= SIM_STEP;
         }
 
-        if focused && !just_focused {
+        if focused && !just_focused && state.departure.is_none() {
             if is_mouse_button_down(MouseButton::Left) {
                 state.work(delta, elapsed);
             } else {
@@ -404,9 +405,12 @@ async fn run(game: Expedition, settings: Options) {
             if is_mouse_button_pressed(MouseButton::Right) {
                 state.interact(true, elapsed);
             }
-            if is_key_pressed(KeyCode::R) && state.travel(elapsed, input.sprint) {
-                state.prime_view(&atlas);
+            if is_key_pressed(KeyCode::R) {
+                state.begin_departure(elapsed, input.sprint);
             }
+        }
+        if state.finish_departure(elapsed) {
+            state.prime_view(&atlas);
         }
 
         if !focused {
@@ -521,6 +525,7 @@ struct Live {
     notice: Option<(String, f32)>,
     swing: f32,
     travel_flash: f32,
+    departure: Option<(Realm, f32)>,
     stride: f32,
     chips: Vec<Chip>,
     fauna: Fauna,
@@ -528,16 +533,20 @@ struct Live {
     weather_art: WeatherArt,
     hurt: f32,
     mining: Mining,
+    hand_tool: Option<ToolKind>,
+    tool_raise: f32,
 }
 
 impl Live {
     fn new(game: Expedition) -> Self {
+        let hand_tool = game.equipment.equipped().map(|(tool, _)| tool);
         Self {
             game,
             renderer: Renderer::new(),
             notice: None,
             swing: 0.0,
             travel_flash: 0.0,
+            departure: None,
             stride: 0.0,
             chips: Vec::new(),
             fauna: Fauna::new(),
@@ -545,6 +554,8 @@ impl Live {
             weather_art: WeatherArt::new(),
             hurt: 0.0,
             mining: Mining::default(),
+            hand_tool,
+            tool_raise: if hand_tool.is_some() { 1.0 } else { 0.0 },
         }
     }
 
@@ -599,6 +610,18 @@ impl Live {
         self.stride += dt * horizontal_speed * 2.7;
         self.swing = (self.swing - dt * 3.8).max(0.0);
         self.travel_flash = (self.travel_flash - dt * 1.1).max(0.0);
+        if let Some((tool, _)) = self.game.equipment.equipped() {
+            if self.hand_tool != Some(tool) {
+                self.hand_tool = Some(tool);
+                self.tool_raise = 0.0;
+            }
+            self.tool_raise = (self.tool_raise + dt * 5.2).min(1.0);
+        } else {
+            self.tool_raise = (self.tool_raise - dt * 6.0).max(0.0);
+            if self.tool_raise == 0.0 {
+                self.hand_tool = None;
+            }
+        }
         for chip in &mut self.chips {
             chip.age += dt;
             chip.velocity -= Vec3::Y * dt * 10.0;
@@ -773,20 +796,40 @@ impl Live {
         }
     }
 
-    fn travel(&mut self, time: f32, reverse: bool) -> bool {
+    fn waypost_destination(&mut self, time: f32, reverse: bool) -> Option<Realm> {
         if self
             .hit()
             .is_none_or(|hit| !self.game.terrain.sample(hit.block).is_waypost())
         {
             self.notify("Aim at a Waypost to travel", time);
-            return false;
+            return None;
         }
         let current = Realm::ALL
             .iter()
             .position(|&realm| realm == self.game.terrain.realm)
             .unwrap();
         let stride = if reverse { Realm::ALL.len() - 1 } else { 1 };
-        self.arrive(Realm::ALL[(current + stride) % Realm::ALL.len()], time);
+        Some(Realm::ALL[(current + stride) % Realm::ALL.len()])
+    }
+
+    fn begin_departure(&mut self, time: f32, reverse: bool) -> bool {
+        let Some(realm) = self.waypost_destination(time, reverse) else {
+            return false;
+        };
+        self.departure = Some((realm, time));
+        self.mining.reset();
+        self.notify(format!("Crossing to {}", realm.name()), time);
+        true
+    }
+
+    fn finish_departure(&mut self, time: f32) -> bool {
+        let Some((realm, _)) = self
+            .departure
+            .filter(|&(_, start)| time - start >= DEPARTURE_SECONDS)
+        else {
+            return false;
+        };
+        self.arrive(realm, time);
         true
     }
 
@@ -835,6 +878,7 @@ impl Live {
     }
 
     fn arrive(&mut self, realm: Realm, time: f32) {
+        self.departure = None;
         self.game.travel(realm);
         self.renderer.clear();
         self.chips.clear();
@@ -948,6 +992,26 @@ impl Live {
                 Color::new(0.87, 0.76, 0.53, fade),
             );
         }
+        if let Some((_, start)) = self.departure {
+            let progress = ((now - start) / DEPARTURE_SECONDS).clamp(0.0, 1.0);
+            let viewport = vec2(screen_width(), screen_height());
+            draw_rectangle(
+                0.0,
+                0.0,
+                viewport.x,
+                viewport.y,
+                Color::new(0.49, 0.72, 0.64, progress.powi(2) * 0.44),
+            );
+            let center = viewport * 0.5;
+            let radius = viewport.y * (0.03 + 0.15 * progress);
+            let points =
+                [Vec2::NEG_Y, Vec2::X, Vec2::Y, Vec2::NEG_X].map(|axis| center + axis * radius);
+            let ink = Color::new(0.79, 0.93, 0.81, (1.0 - progress * 0.5) * 0.74);
+            for i in 0..points.len() {
+                let [a, b] = [points[i], points[(i + 1) % points.len()]];
+                draw_line(a.x, a.y, b.x, b.y, 2.0, ink);
+            }
+        }
         if focus && !kit {
             self.hand(atlas, bob);
         }
@@ -968,7 +1032,7 @@ impl Live {
                 fps: metrics.then(get_fps),
                 health: self.game.vitals.health(),
                 breath: self.game.vitals.breath(),
-                equipment: self.game.equipment.equipped(),
+                equipment: &self.game.equipment,
                 survey: self.survey_bearing(),
             },
             &self.game.inventory,
@@ -1018,24 +1082,32 @@ impl Live {
 
     fn hand(&self, atlas: &Atlas, bob: f32) {
         let selected = self.game.inventory.selected();
-        let working = self.mining.fraction() > 0.0;
-        let tool = self
-            .game
-            .equipment
-            .equipped()
-            .filter(|_| working || selected.is_none());
+        let tool = self.hand_tool;
         if selected.is_none() && tool.is_none() {
             return;
         }
         let unit = (screen_height() / 720.0).min(1.3);
-        let swing = (self.swing * std::f32::consts::PI).sin()
-            + if self.mining.fraction() > 0.0 {
-                0.34 + 0.2 * (self.mining.fraction() * 19.0).sin()
-            } else {
-                0.0
-            };
+        let mining = self.mining.fraction();
+        let work = if mining <= 0.0 {
+            0.0
+        } else if tool == Some(ToolKind::KilnChisel) {
+            let strike = 1.0 - (2.0 * mining - 1.0).abs();
+            0.14 + 0.58 * strike.powi(2)
+        } else {
+            0.34 + 0.2 * (mining * 19.0).sin()
+        };
+        let swing = (self.swing * std::f32::consts::PI).sin() + work;
         let shoulder = vec2(screen_width() * 0.86, screen_height() - 13.0 * unit);
-        let grip = shoulder + vec2(-26.0 - 92.0 * swing, -127.0 - 89.0 * swing + bob * 75.0) * unit;
+        let lowered = if tool.is_some() {
+            176.0 * (1.0 - self.tool_raise).powi(2)
+        } else {
+            0.0
+        };
+        let grip = shoulder
+            + vec2(
+                -26.0 - 92.0 * swing,
+                -127.0 - 89.0 * swing + bob * 75.0 + lowered,
+            ) * unit;
         let end = shoulder + vec2(41.0, 4.0) * unit;
         let wrist = grip + vec2(2.0, 19.0) * unit;
         draw_triangle(
@@ -1058,8 +1130,13 @@ impl Live {
             4.0 * unit,
             color_u8!(193, 148, 87, 255),
         );
-        if let Some((tool, _)) = tool {
-            ui::tool_shape(tool, grip, unit * 74.0, -swing * 0.61);
+        if let Some(tool) = tool {
+            let angle = if tool == ToolKind::KilnChisel {
+                -0.22
+            } else {
+                0.0
+            };
+            ui::tool_shape(tool, grip, unit * 74.0, angle - swing * 0.61);
         } else if let Some(stack) = selected {
             held_block(atlas, stack.block, grip, unit, swing);
         }

@@ -79,13 +79,11 @@ impl Pocket {
         }
     }
 
-    fn click(self, kit: &mut Inventory, cache: &mut Cache, transfer: bool, split: bool) {
-        match (self, transfer) {
-            (Self::Kit(index), true) => cache.store_from_kit(kit, index),
-            (Self::Cache(index), true) => cache.take_to_kit(kit, index),
-            (Self::Kit(index), false) => kit.click(index, split),
-            (Self::Cache(index), false) => cache.click(kit, index, split),
-        };
+    fn click(self, kit: &mut Inventory, cache: &mut Cache, split: bool) {
+        match self {
+            Self::Kit(index) => kit.click(index, split),
+            Self::Cache(index) => cache.click(kit, index, split),
+        }
     }
 }
 
@@ -202,14 +200,18 @@ pub fn draw(kit: &mut Inventory, cache: &mut Cache, atlas: &Atlas) {
     match stock_ui::action(active, kit.cursor.is_some(), crate::pressed_belt_slot()) {
         Action::Click { pocket, split } => {
             if let Some(pocket) = Pocket::at(pocket) {
-                pocket.click(kit, cache, false, split);
+                pocket.click(kit, cache, split);
             }
         }
-        Action::Transfer(pocket) => {
-            if let Some(pocket) = Pocket::at(pocket) {
-                pocket.click(kit, cache, true, false);
+        Action::Transfer(pocket) => match Pocket::at(pocket) {
+            Some(Pocket::Kit(index)) => {
+                stock_ui::report_transfer(cache.store_from_kit(kit, index), "No room in the cache")
             }
-        }
+            Some(Pocket::Cache(index)) => {
+                stock_ui::report_transfer(cache.take_to_kit(kit, index), "No room in the field kit")
+            }
+            None => {}
+        },
         Action::Belt { pocket, slot } => match pocket.and_then(Pocket::at) {
             Some(Pocket::Kit(index)) => kit.swap_with_belt(index, slot),
             Some(Pocket::Cache(index)) => cache.swap_with_belt(kit, index, slot),
@@ -271,7 +273,7 @@ fn draw_frame(c: Canvas, kit: &Inventory, cache: &Cache) {
 
     c.text("Field Kit", KIT_X, 102.0, 23, PARCHMENT);
     c.right(
-        "Drag to spread / Double-click to gather",
+        "Pick up first / L-drag evenly / R-drag one each",
         KIT_RIGHT,
         101.0,
         15,
@@ -302,6 +304,7 @@ fn draw_frame(c: Canvas, kit: &Inventory, cache: &Cache) {
     c.text("Cache pockets", CACHE_X, 115.0, 23, PARCHMENT);
     c.right(&pocket_count(&cache.slots), CACHE_RIGHT, 115.0, 15, MUTED);
     c.line(CACHE_X, 124.0, CACHE_RIGHT, 124.0, BRASS);
+    c.right("Double-click to gather", KIT_RIGHT, 429.0, 14, MUTED);
 
     c.control(KIT_X, 477.0, "LMB", "Pick up / Place");
     c.control(242.0, 477.0, "RMB", "Split / Place one");
@@ -396,13 +399,21 @@ fn draw_readout(c: Canvas, kit: &Inventory, cache: &Cache, hovered: Option<Pocke
     );
     if let Some(stack) = stack {
         c.right(&format!("QTY {}", stack.count), 877.0, 456.0, 15, MUTED);
-        if let Some(pocket) = hovered.filter(|_| shift) {
-            let destination = match pocket {
-                Pocket::Kit(_) => "Send to cache",
-                Pocket::Cache(_) => "Send to field kit",
-            };
-            c.right(destination, 775.0, 456.0, 15, AMBER);
-        }
+    }
+    if let Some((notice, warning)) = stock_ui::notice() {
+        c.right(
+            &notice,
+            775.0,
+            456.0,
+            16,
+            if warning { AMBER } else { TEAL },
+        );
+    } else if let Some(pocket) = hovered.filter(|_| shift && stack.is_some()) {
+        let destination = match pocket {
+            Pocket::Kit(_) => "Send to cache",
+            Pocket::Cache(_) => "Send to field kit",
+        };
+        c.right(destination, 775.0, 456.0, 15, AMBER);
     }
 }
 

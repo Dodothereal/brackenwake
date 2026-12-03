@@ -213,16 +213,14 @@ impl Pocket {
             Self::Cargo => Slot::Output,
             Self::Payload(slot) => slot,
         };
-        if machine.accepts(slot, block) {
-            return None;
-        }
-        Some(match self {
-            Self::Cargo => "Cargo must match the runway filter",
-            Self::Payload(Slot::Feed) => "Feed requires a material with a firing recipe",
-            Self::Payload(Slot::Fuel) => "Fuel accepts Log, Boards or Ember",
-            Self::Payload(Slot::Output) if belt_swap => "Use an empty belt pocket to take output",
-            _ => "Output only allows withdrawals",
-        })
+        machine
+            .deposit_rejection(slot, block)
+            .map(|reason| match self {
+                Self::Payload(Slot::Output) if belt_swap => {
+                    "Use an empty belt pocket to take output"
+                }
+                _ => reason,
+            })
     }
 
     fn drag_rejection(self, machine: &Machine, kit: &Inventory) -> Option<&'static str> {
@@ -233,17 +231,29 @@ impl Pocket {
         })
     }
 
-    fn click(self, machine: &mut Machine, kit: &mut Inventory, shift: bool, split: bool) {
-        match (self, shift) {
-            (Self::Stock(index), false) => kit.click(index, split),
-            (Self::Stock(index), true) => {
-                machine.store_from_kit(index, kit);
-            }
-            (Self::Cargo, false) => machine.click(Slot::Output, kit, split),
-            (Self::Cargo, true) => machine.take_to_kit(Slot::Output, kit),
-            (Self::Payload(slot), false) => machine.click(slot, kit, split),
-            (Self::Payload(slot), true) => machine.take_to_kit(slot, kit),
-        };
+    fn click(self, machine: &mut Machine, kit: &mut Inventory, split: bool) {
+        match self {
+            Self::Stock(index) => kit.click(index, split),
+            Self::Cargo => machine.click(Slot::Output, kit, split),
+            Self::Payload(slot) => machine.click(slot, kit, split),
+        }
+    }
+
+    fn transfer(self, machine: &mut Machine, kit: &mut Inventory) {
+        match self {
+            Self::Stock(index) => stock_ui::report_transfer(
+                machine.store_from_kit(index, kit),
+                "Pocket is full or contains other stock",
+            ),
+            Self::Cargo => stock_ui::report_transfer(
+                machine.take_to_kit(Slot::Output, kit),
+                "No room in the field kit",
+            ),
+            Self::Payload(slot) => stock_ui::report_transfer(
+                machine.take_to_kit(slot, kit),
+                "No room in the field kit",
+            ),
+        }
     }
 }
 
@@ -354,13 +364,13 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
                 {
                     stock_ui::reject(reason);
                 } else {
-                    target.click(machine, kit, false, split);
+                    target.click(machine, kit, split);
                 }
             }
         }
         Action::Transfer(pocket) => {
             if let Some(target) = hovered.filter(|target| target.index() == pocket) {
-                target.click(machine, kit, true, false);
+                target.transfer(machine, kit);
             }
         }
         Action::Belt {
@@ -414,13 +424,7 @@ fn draw_frame(c: Canvas, atlas: &Atlas, block: Block) {
 fn draw_stock(c: Canvas, kit: &Inventory) {
     c.plate(STOCK, SPRUCE, RULE);
     c.text("Field kit", 471.0, 112.0, 26, PARCHMENT);
-    c.right(
-        "Drag to spread / Double-click to gather",
-        855.0,
-        111.0,
-        14,
-        MUTED,
-    );
+    c.right("Double-click to gather", 855.0, 111.0, 14, MUTED);
     for (name, slots, baseline) in [
         ("BELT", &kit.slots[..BELT], 136.0),
         ("PACK", &kit.slots[BELT..], 221.0),
@@ -439,6 +443,13 @@ fn draw_stock(c: Canvas, kit: &Inventory) {
         );
     }
     c.rule(471.0, 855.0, 204.0, RULE);
+    c.text(
+        "Pick up first / L-drag evenly / R-drag one each",
+        471.0,
+        412.0,
+        15,
+        MUTED,
+    );
 }
 
 fn draw_pocket(
@@ -840,14 +851,11 @@ fn draw_readout(
         }
         None => ("SELECTED".to_owned(), "Empty belt slot", ""),
     };
-    let blocked = hovered
-        .and_then(|pocket| pocket.drag_rejection(machine, kit))
-        .or_else(stock_ui::rejection)
-        .or_else(|| {
-            hovered
-                .zip(kit.cursor)
-                .and_then(|(pocket, held)| pocket.rejection(machine, held.block, false))
-        });
+    let drag_warning = hovered.and_then(|pocket| pocket.drag_rejection(machine, kit));
+    let deposit_warning = hovered
+        .zip(kit.cursor)
+        .filter(|_| !shift)
+        .and_then(|(pocket, held)| pocket.rejection(machine, held.block, false));
     let stack = hovered.map_or_else(|| kit.selected(), |pocket| pocket.stack(machine, kit));
     c.plate(INSPECT, WELL, RULE);
     c.text(
@@ -865,7 +873,17 @@ fn draw_readout(
     } else {
         c.text(empty, 137.0, 464.0, 19, MUTED);
     }
-    if let Some(reason) = blocked {
+    if let Some(reason) = drag_warning {
+        c.right(reason, 765.0, 463.0, 16, AMBER);
+    } else if let Some((notice, warning)) = stock_ui::notice() {
+        c.right(
+            &notice,
+            765.0,
+            463.0,
+            16,
+            if warning { AMBER } else { TEAL },
+        );
+    } else if let Some(reason) = deposit_warning {
         c.right(reason, 765.0, 463.0, 16, AMBER);
     } else {
         c.right(help, 765.0, 463.0, 16, MUTED);

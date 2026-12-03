@@ -210,16 +210,18 @@ impl Inventory {
     }
 
     /// Move to the opposite section, keeping any remainder in its source slot.
-    pub fn quick_move(&mut self, slot: usize) {
+    pub fn quick_move(&mut self, slot: usize) -> StockTransfer {
         let (belt, pack) = self.slots.split_at_mut(BELT);
         let (section, destination, index) = if slot < BELT {
             (belt, pack, slot)
         } else {
             (pack, belt, slot - BELT)
         };
-        if let Some(source) = section.get_mut(index) {
-            move_stack(source, destination);
-        }
+        section
+            .get_mut(index)
+            .map_or(StockTransfer::Empty, |source| {
+                move_stack(source, destination)
+            })
     }
 
     pub fn swap_with_belt(&mut self, slot: usize, belt_slot: usize) {
@@ -491,10 +493,29 @@ pub(crate) fn valid_stack(stack: Stack) -> bool {
     !matches!(stack.block, Block::Air | Block::Anchor) && (1..=MAX_STACK).contains(&stack.count)
 }
 
-pub(crate) fn move_stack(source: &mut Option<Stack>, destination: &mut [Option<Stack>]) {
-    if let Some(stack) = *source {
-        let remaining = insert_into(destination, stack.block, stack.count);
-        *source = stack_with_count(stack.block, remaining);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StockTransfer {
+    Empty,
+    Rejected(&'static str),
+    NoRoom,
+    Moved { count: u16, remaining: u16 },
+}
+
+pub(crate) fn move_stack(
+    source: &mut Option<Stack>,
+    destination: &mut [Option<Stack>],
+) -> StockTransfer {
+    let Some(stack) = *source else {
+        return StockTransfer::Empty;
+    };
+    let remaining = insert_into(destination, stack.block, stack.count);
+    if remaining == stack.count {
+        return StockTransfer::NoRoom;
+    }
+    *source = stack_with_count(stack.block, remaining);
+    StockTransfer::Moved {
+        count: stack.count - remaining,
+        remaining,
     }
 }
 

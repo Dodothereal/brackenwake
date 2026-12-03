@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use macroquad::prelude::*;
 
 use crate::Panel;
-use crate::inventory::{SLOTS, SpreadMode};
+use crate::inventory::{SLOTS, SpreadMode, StockTransfer};
 use crate::storage::CACHE_SLOTS;
 
 const POCKET_CAPACITY: usize = SLOTS + CACHE_SLOTS;
@@ -62,11 +63,17 @@ pub enum Action {
     Spread(Drag),
 }
 
+#[derive(Clone, Copy)]
+enum Notice {
+    Rejected(&'static str),
+    Moved { count: u16, remaining: u16 },
+}
+
 thread_local! {
     static PANEL: Cell<Option<Panel>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
     static PICKUP: Cell<Option<(usize, f64)>> = const { Cell::new(None) };
-    static REJECTION: Cell<Option<(&'static str, f64)>> = const { Cell::new(None) };
+    static NOTICE: Cell<Option<(Notice, f64)>> = const { Cell::new(None) };
 }
 
 /// A pending gesture belongs to the panel where it began, including fixture identity.
@@ -74,19 +81,38 @@ pub fn activate(panel: Option<Panel>) {
     if PANEL.replace(panel) != panel {
         DRAG.set(None);
         PICKUP.set(None);
-        REJECTION.set(None);
+        NOTICE.set(None);
     }
 }
 
 pub fn reject(reason: &'static str) {
-    REJECTION.set(Some((reason, get_time() + 2.4)));
+    NOTICE.set(Some((Notice::Rejected(reason), get_time() + 2.4)));
 }
 
-pub fn rejection() -> Option<&'static str> {
-    REJECTION
-        .get()
-        .filter(|&(_, end)| get_time() < end)
-        .map(|(reason, _)| reason)
+pub fn report_transfer(transfer: StockTransfer, no_room: &'static str) {
+    match transfer {
+        StockTransfer::Empty => {}
+        StockTransfer::Rejected(reason) => reject(reason),
+        StockTransfer::NoRoom => reject(no_room),
+        StockTransfer::Moved { count, remaining } => {
+            NOTICE.set(Some((Notice::Moved { count, remaining }, get_time() + 2.4)));
+        }
+    }
+}
+
+pub fn notice() -> Option<(Cow<'static, str>, bool)> {
+    let (notice, _) = NOTICE.get().filter(|&(_, end)| get_time() < end)?;
+    Some(match notice {
+        Notice::Rejected(reason) => (reason.into(), true),
+        Notice::Moved {
+            count,
+            remaining: 0,
+        } => (format!("Moved {count}").into(), false),
+        Notice::Moved { count, remaining } => (
+            format!("Moved {count} / {}", count + remaining).into(),
+            true,
+        ),
+    })
 }
 
 pub fn visited(pocket: usize) -> bool {
@@ -121,7 +147,7 @@ pub fn action(hovered: Option<(usize, bool)>, holding: bool, belt: Option<usize>
     }
     if let Some(slot) = belt {
         PICKUP.set(None);
-        REJECTION.set(None);
+        NOTICE.set(None);
         return Action::Belt { pocket, slot };
     }
     let button = [MouseButton::Left, MouseButton::Right]
@@ -130,7 +156,7 @@ pub fn action(hovered: Option<(usize, bool)>, holding: bool, belt: Option<usize>
     let Some(button) = button else {
         return Action::None;
     };
-    REJECTION.set(None);
+    NOTICE.set(None);
     let recent = PICKUP.take();
     let Some((pocket, occupied)) = hovered.filter(|&(index, _)| index < POCKET_CAPACITY) else {
         return Action::None;

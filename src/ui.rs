@@ -74,7 +74,7 @@ pub struct Hud<'a> {
     pub fps: Option<i32>,
     pub health: f32,
     pub breath: f32,
-    pub equipment: Option<(ToolKind, u16)>,
+    pub equipment: &'a Equipment,
     pub survey: Option<SurveyBearing>,
 }
 
@@ -356,19 +356,6 @@ pub fn hud(a: Hud<'_>, inventory: &Inventory, atlas: &Atlas) {
         draw_vital(meters, readout_width, 35.0, "BREATH", a.breath, TEAL);
     }
 
-    if let Some((kind, durability)) = a.equipment {
-        let tool = meters.sub(0.0, if a.breath < 0.995 { 57.0 } else { 37.0 });
-        tool.plate(Rect::new(0.0, 0.0, readout_width, 29.0));
-        tool.fit(kind.name(), 10.0, 19.0, 14, readout_width - 64.0, PARCHMENT);
-        tool.right(
-            &format!("{durability}/{}", kind.maximum()),
-            readout_width - 9.0,
-            19.0,
-            13,
-            TEAL,
-        );
-    }
-
     let belt_width = 568.0;
     let belt_x = (screen.x - belt_width) * 0.5;
     let belt_y = screen.y - 135.0;
@@ -421,14 +408,23 @@ fn draw_vital(c: Canvas, width: f32, y: f32, label: &str, value: f32, color: Col
     }
 }
 
-fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas, tool: Option<(ToolKind, u16)>) {
+fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas, equipment: &Equipment) {
     c.plate(Rect::new(0.0, 0.0, 568.0, 112.0));
     c.text("QUICK BELT", 14.0, 20.0, 13, AMBER);
-    if let Some((kind, life)) = tool {
-        tool_shape(kind, c.point(119.0, 15.0), 22.0 * c.scale, 0.0);
-        c.rect(Rect::new(136.0, 14.0, 34.0, 3.0), RULE);
-        let fraction = f32::from(life) / f32::from(kind.maximum());
-        c.rect(Rect::new(136.0, 14.0, 34.0 * fraction, 3.0), TEAL);
+    if let Some((kind, life)) = equipment.installed() {
+        let drawn = equipment.equipped().is_some();
+        let state = if drawn { "Drawn" } else { "Stowed" };
+        let ink = if drawn { TEAL } else { MUTED };
+        tool_shape(kind, c.point(118.0, 15.0), 25.0 * c.scale, 0.0);
+        c.fit(
+            &format!("{} / {state}", kind.name()),
+            137.0,
+            20.0,
+            16,
+            199.0,
+            ink,
+        );
+        c.right(&format!("{life}/{}", kind.maximum()), 405.0, 20.0, 15, ink);
     }
     let selected = inventory
         .selected()
@@ -447,9 +443,12 @@ fn draw_hud_belt(c: Canvas, inventory: &Inventory, atlas: &Atlas, tool: Option<(
         );
     }
     shortcut(c, 14.0, 86.0, "E", "Field Kit");
-    shortcut(c, 151.0, 86.0, "1-8", "Equip");
-    shortcut(c, 287.0, 86.0, "Hold LMB", "Gather");
-    shortcut(c, 424.0, 86.0, "RMB", "Build");
+    shortcut(c, 135.0, 86.0, "1-8", "Equip");
+    if equipment.installed().is_some() {
+        shortcut(c, 231.0, 86.0, "Q", "Draw / Stow");
+    }
+    shortcut(c, 353.0, 86.0, "Hold LMB", "Gather");
+    shortcut(c, 484.0, 86.0, "RMB", "Build");
 }
 
 fn draw_reticle(c: Canvas, target: Option<Block>) {
@@ -507,7 +506,8 @@ const RECIPE_X: f32 = 575.0;
 const RECIPE_Y: f32 = 126.0;
 const RECIPE_W: f32 = 376.0;
 const RECIPE_STEP: f32 = 60.0;
-const VISIBLE_RECIPES: usize = 6;
+const VISIBLE_RECIPES: usize = 5;
+const RECIPE_COST: Rect = Rect::new(RECIPE_X, 430.0, 399.0, 53.0);
 const PIN_FILTER: Rect = Rect::new(646.0, 84.0, 63.0, 27.0);
 const RECIPE_SEARCH: Rect = Rect::new(718.0, 84.0, 114.0, 27.0);
 const CLEAR_SEARCH: Rect = Rect::new(809.0, 84.0, 23.0, 27.0);
@@ -696,7 +696,7 @@ fn craft_rect(row: Rect) -> Rect {
 }
 
 fn scroll_button(down: bool) -> Rect {
-    Rect::new(955.0, if down { 456.0 } else { RECIPE_Y }, 19.0, 25.0)
+    Rect::new(955.0, if down { 396.0 } else { RECIPE_Y }, 19.0, 25.0)
 }
 
 pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
@@ -749,7 +749,14 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
     };
     match stock_ui::action(hovered, inventory.cursor.is_some(), belt) {
         Action::Click { pocket, split } => inventory.click(pocket, split),
-        Action::Transfer(pocket) => inventory.quick_move(pocket),
+        Action::Transfer(pocket) => stock_ui::report_transfer(
+            inventory.quick_move(pocket),
+            if pocket < BELT {
+                "No room in the pack"
+            } else {
+                "No room on the belt"
+            },
+        ),
         Action::Belt {
             pocket: Some(pocket),
             slot,
@@ -804,7 +811,12 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         if pins_only { TEAL } else { MUTED },
     );
     SEARCH.with_borrow(|search| search.draw(c));
-    if let Some((notice, expires)) = CRAFT_NOTICE.get().filter(|&(_, end)| get_time() < end) {
+    if let Some((notice, warning)) = stock_ui::notice() {
+        let ink = if warning { AMBER } else { TEAL };
+        c.diamond(649.0, 39.0, 3.0, ink);
+        c.text(&notice, 661.0, 44.0, 15, ink);
+    } else if let Some((notice, expires)) = CRAFT_NOTICE.get().filter(|&(_, end)| get_time() < end)
+    {
         let alpha = ((expires - get_time()) * 4.0).clamp(0.0, 1.0) as f32;
         c.diamond(649.0, 39.0, 3.0, Color { a: alpha, ..TEAL });
         c.text(
@@ -860,6 +872,13 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         c.center(empty, 761.0, 213.0, 21, MUTED);
     }
     draw_scroll(c, pointer, start_recipe, matching.len());
+    draw_recipe_cost(
+        c,
+        atlas,
+        hovered_recipe.map(|(_, recipe)| *recipe),
+        inventory,
+        shift,
+    );
 
     if let Some(stack) = inventory.cursor.filter(|_| hovered_recipe.is_none()) {
         let name = stack.block.name();
@@ -878,25 +897,22 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         );
     } else if let Some(stack) = hovered_slot.and_then(|index| inventory.slots[index]) {
         draw_stack_tip(c, pointer, logical_screen, stack);
-    } else if let Some((row, recipe)) = hovered_recipe {
-        if pin_rect(recipe_rect(row)).contains(pointer) {
-            let tip = pointer_card(c, pointer, logical_screen, 119.0, 34.0);
-            tip.plate(Rect::new(0.0, 0.0, 119.0, 34.0));
-            tip.text(
-                if inventory.pinned(recipe) {
-                    "Remove pin"
-                } else {
-                    "Pin recipe"
-                },
-                10.0,
-                22.0,
-                15,
-                AMBER,
-            );
-        } else {
-            let batch = shift.then(|| inventory.maximum_batches(recipe)).flatten();
-            draw_recipe_tip(c, pointer, logical_screen, recipe, inventory, batch);
-        }
+    } else if let Some((row, recipe)) = hovered_recipe
+        && pin_rect(recipe_rect(row)).contains(pointer)
+    {
+        let tip = pointer_card(c, pointer, logical_screen, 119.0, 34.0);
+        tip.plate(Rect::new(0.0, 0.0, 119.0, 34.0));
+        tip.text(
+            if inventory.pinned(recipe) {
+                "Remove pin"
+            } else {
+                "Pin recipe"
+            },
+            10.0,
+            22.0,
+            15,
+            AMBER,
+        );
     }
     feedback
 }
@@ -1013,6 +1029,8 @@ fn draw_kit_details(c: Canvas, atlas: &Atlas, inventory: &Inventory, hovered_slo
             },
             inventory.slots[index],
         )
+    } else if let Some(held) = inventory.cursor {
+        ("IN HAND", Some(held))
     } else {
         ("EQUIPPED", inventory.selected())
     };
@@ -1060,9 +1078,9 @@ fn draw_recipe(
     let output_count = format!("x{}", recipe.output.count);
     row.right(&output_count, 43.0, 47.0, 11, MUTED);
     for (i, &(block, count)) in recipe.inputs.iter().take(5).enumerate() {
-        let x = 67.0 + i as f32 * 39.0;
+        let x = 69.0 + i as f32 * 43.0;
         row.icon(atlas, block, x, 39.0, 16.0);
-        row.text(&count.to_string(), x + 11.0, 44.0, 12, MUTED);
+        row.text(&count.to_string(), x + 11.0, 44.0, 15, PARCHMENT);
     }
     let action = match offer {
         RecipeOffer::Craft => std::borrow::Cow::Borrowed("CRAFT"),
@@ -1143,7 +1161,7 @@ fn draw_scroll(c: Canvas, pointer: Vec2, offset: usize, total: usize) {
         c.line(x - 4.0, y + sign * 2.0, x, y - sign * 2.0, ink);
         c.line(x, y - sign * 2.0, x + 4.0, y + sign * 2.0, ink);
     }
-    let track = Rect::new(962.0, 158.0, 5.0, 291.0);
+    let track = Rect::new(962.0, 158.0, 5.0, 231.0);
     c.rect(track, RULE);
     let grip = (track.h * VISIBLE_RECIPES as f32 / total as f32).max(15.0);
     let top = track.y + (track.h - grip) * offset as f32 / limit as f32;
@@ -1177,35 +1195,43 @@ fn draw_stack_tip(c: Canvas, pointer: Vec2, viewport: Rect, stack: Stack) {
     tip.text(&format!("Quantity  {}", stack.count), 12.0, 42.0, 13, MUTED);
 }
 
-fn draw_recipe_tip(
+fn draw_recipe_cost(
     c: Canvas,
-    pointer: Vec2,
-    viewport: Rect,
-    recipe: &Recipe,
+    atlas: &Atlas,
+    recipe: Option<&Recipe>,
     inventory: &Inventory,
-    batch: Option<u16>,
+    shift: bool,
 ) {
-    let width = 222.0;
-    let height = 37.0 + 20.0 * recipe.inputs.len() as f32;
-    let tip = pointer_card(c, pointer, viewport, width, height);
-    tip.plate(Rect::new(0.0, 0.0, width, height));
+    c.rect(RECIPE_COST, SPRUCE);
+    c.outline(RECIPE_COST, RULE);
+    let cost = c.sub(RECIPE_COST.x, RECIPE_COST.y);
+    let Some(recipe) = recipe else {
+        cost.text("Hover a recipe to see its cost", 13.0, 32.0, 17, MUTED);
+        return;
+    };
+    let batch = shift.then(|| inventory.maximum_batches(recipe)).flatten();
+    let width = RECIPE_COST.w;
     let heading = if batch.is_some() {
         "TOTAL INGREDIENTS"
     } else {
         "INGREDIENTS"
     };
-    tip.text(heading, 12.0, 21.0, 12, AMBER);
-    tip.right("HAVE / NEED", width - 12.0, 21.0, 11, MUTED);
+    cost.text(heading, 13.0, 17.0, 13, AMBER);
+    cost.right("HAVE / NEED", width - 13.0, 17.0, 13, MUTED);
+    let cell = (width - 20.0) / recipe.inputs.len().max(1) as f32;
     for (i, &(block, count)) in recipe.inputs.iter().enumerate() {
-        let y = 42.0 + i as f32 * 20.0;
+        let x = 12.0 + cell * i as f32;
         let owned = inventory.owned(block);
         let count = count * batch.unwrap_or(1);
-        tip.fit(block.name(), 12.0, y, 15, 137.0, PARCHMENT);
-        tip.right(
-            &format!("{owned} / {count}"),
-            width - 12.0,
-            y,
-            14,
+        let quantity = format!("{owned} / {count}");
+        let label = (cell - 34.0 - text_width(&quantity, 16)).max(8.0);
+        cost.icon(atlas, block, x + 8.0, 36.0, 16.0);
+        cost.fit(block.name(), x + 21.0, 42.0, 15, label, PARCHMENT);
+        cost.right(
+            &quantity,
+            x + cell - 8.0,
+            42.0,
+            16,
             if owned < count { AMBER } else { TEAL },
         );
     }

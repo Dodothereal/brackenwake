@@ -143,8 +143,14 @@ pub async fn record(
             }
             130 | 198 | 239 => {
                 aim_at_marker(live).ok_or_else(|| problem("waypost is not in reach"))?;
-                if !live.travel(now, false) {
-                    return Err(problem("waypost transition failed").into());
+                if !live.begin_departure(now, false) {
+                    return Err(problem("waypost departure failed").into());
+                }
+                log(&mut trace, live, frame, "depart", "waypost cue shown")?;
+            }
+            135 | 203 | 244 => {
+                if !live.finish_departure(now) {
+                    return Err(problem("waypost transition did not finish").into());
                 }
                 live.stream(atlas, 81);
                 live.game.inventory.selected = 0;

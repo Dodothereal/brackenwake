@@ -1,17 +1,21 @@
 use std::cell::RefCell;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
-use crate::workshop::{Machine, MachineKind, Slot};
+use crate::workshop::{Facing, Machine, MachineKind};
 use crate::world::{Block, Pos};
 
 const ROLLER_FACETS: usize = 8;
 const ROLLER_CENTERS: [f32; 3] = [-0.286, 0.0, 0.286];
-// Two rails with markings, three roller skins, and a six-sided payload.
-const MAX_QUADS: usize = 2 * (6 + 2) + ROLLER_CENTERS.len() * ROLLER_FACETS + 6;
+const RUNWAY_QUADS: usize = 2 * (6 + 2) + ROLLER_CENTERS.len() * ROLLER_FACETS;
+// Rails and rollers, with room for a departing item, a cache pull, and standing stock.
+const MAX_QUADS: usize = RUNWAY_QUADS + 3 * 6;
 const QUAD_INDICES: [u16; MAX_QUADS * 6] = quad_indices();
+const CARGO_DECK: f32 = 1.089;
+const CARGO_RECESSED: f32 = 0.795;
+const CARGO_FORWARD: Vec3 = Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2);
 
 thread_local! {
     static VERTICES: RefCell<Vec<Vertex>> = RefCell::new(Vec::with_capacity(MAX_QUADS * 4));
@@ -19,23 +23,16 @@ thread_local! {
 
 /// Submit Workshop details to the active world camera, after the solid terrain.
 pub fn draw(pos: Pos, machine: &Machine, time: f32, phase: f32, atlas: &Atlas, ambient: Vec3) {
-    let origin = Vec3::from_array(pos.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5);
-    let forward = Vec3::from_array(machine.facing.offset().map(|n| n as f32));
     let variation = pos[0].rem_euclid(17) as f32 * 0.67 + pos[2].rem_euclid(13) as f32 * 0.43;
 
     VERTICES.with_borrow_mut(|vertices| {
         vertices.clear();
-        let mut detail = Detail {
-            vertices,
-            origin,
-            forward,
-            right: Vec3::Y.cross(forward),
-            ambient,
-        };
+        let mut detail = Detail::at_fixture(vertices, pos, machine.facing, ambient);
         match machine.kind {
-            MachineKind::Runway => runway(&mut detail, machine, time + variation, phase),
+            MachineKind::Runway => runway(&mut detail, machine, time + variation),
             MachineKind::Kiln => kiln(&mut detail, machine, time + variation),
         }
+        cargoes(&mut detail, machine, phase.clamp(0.0, 1.0));
         let index_count = vertices.len() / 4 * 6;
         // Macroquad copies these slices into its batch. All the quads share the atlas
         // and use the world's depth test, including the small sparks.
@@ -48,7 +45,7 @@ pub fn draw(pos: Pos, machine: &Machine, time: f32, phase: f32, atlas: &Atlas, a
     });
 }
 
-fn runway(detail: &mut Detail<'_>, machine: &Machine, time: f32, phase: f32) {
+fn runway(detail: &mut Detail<'_>, machine: &Machine, time: f32) {
     let copper = color_u8!(158, 95, 61, 255);
     let glint = color_u8!(223, 161, 98, 255);
     let enamel = color_u8!(107, 154, 134, 255);
@@ -107,22 +104,49 @@ fn runway(detail: &mut Detail<'_>, machine: &Machine, time: f32, phase: f32) {
             );
         }
     }
-    if let Some(payload) = machine.stack(Slot::Output) {
-        // Shrink the silhouette into each end of the belt without entering a
-        // neighboring voxel. A transfer changes which runway draws the stack.
-        let phase = if moving { phase.clamp(0.0, 1.0) } else { 0.5 };
-        let edge = (phase.min(1.0 - phase) * 8.0).min(1.0);
-        let size = edge * edge * (3.0 - 2.0 * edge);
-        if size > 0.01 {
-            let z = (phase - 0.5) * 0.89;
-            detail.cuboid(
-                vec3(-0.108 * size, 1.089, z - 0.103 * size),
-                vec3(0.108 * size, 1.089 + 0.169 * size, z + 0.103 * size),
-                WHITE,
-                Some(payload.block),
-            );
-        }
+}
+
+fn cargoes(detail: &mut Detail<'_>, machine: &Machine, phase: f32) {
+    let on_runway = machine.kind == MachineKind::Runway;
+    let send = machine.sent_cargo();
+    // At the start of departure the moving piece already covers the standing pose.
+    if on_runway
+        && (phase > 0.0 || send.is_none())
+        && let Some(block) = machine.queued_cargo()
+    {
+        detail.cargo(Vec3::Y * CARGO_DECK, block);
     }
+    // The sender draws all of a machine send, including across the recipient's edge.
+    if let Some(send) = send {
+        let to = direction(send.facing);
+        let base = cargo_path(Vec3::ZERO, to, on_runway, send.to_runway, phase);
+        detail.cargo(base, send.block);
+    }
+    // A cache has no workshop detail pass, so the receiving machine draws its pull.
+    if let Some((block, facing)) = machine.pulled_cargo() {
+        let from = -direction(facing);
+        let base = cargo_path(from, Vec3::ZERO, false, on_runway, phase);
+        detail.cargo(base, block);
+    }
+}
+
+fn direction(facing: Facing) -> Vec3 {
+    Vec3::from_array(facing.offset().map(|n| n as f32))
+}
+
+fn cargo_path(from: Vec3, to: Vec3, from_runway: bool, to_runway: bool, phase: f32) -> Vec3 {
+    // Enter or leave enclosed fixtures well within their footprint. Both sides
+    // of the seam stay above the fixture tops at full standing scale.
+    let recess = |progress: f32| {
+        let t = (1.0 - 3.0 * progress).max(0.0);
+        (CARGO_DECK - CARGO_RECESSED) * t * t * (3.0 - 2.0 * t)
+    };
+    let rise = if from_runway { 0.0 } else { recess(phase) };
+    let drop = if to_runway { 0.0 } else { recess(1.0 - phase) };
+    let arc = 4.0 * phase * (1.0 - phase);
+    // A small lift keeps the moving top face clear of standing stock at pickup/arrival.
+    let height = CARGO_DECK - rise - drop + 0.018 * arc * arc;
+    from.lerp(to, phase) + Vec3::Y * height
 }
 
 fn kiln(detail: &mut Detail<'_>, machine: &Machine, time: f32) {
@@ -262,7 +286,35 @@ struct Detail<'a> {
     ambient: Vec3,
 }
 
-impl Detail<'_> {
+impl<'a> Detail<'a> {
+    fn at_fixture(vertices: &'a mut Vec<Vertex>, pos: Pos, facing: Facing, ambient: Vec3) -> Self {
+        let forward = direction(facing);
+        Self {
+            vertices,
+            origin: Vec3::from_array(pos.map(|n| n as f32)) + vec3(0.5, 0.0, 0.5),
+            forward,
+            right: Vec3::Y.cross(forward),
+            ambient,
+        }
+    }
+
+    fn cargo(&mut self, base: Vec3, block: Block) {
+        // Keep the cargo in the same world orientation when it turns onto another runway.
+        let mut cargo = Detail {
+            vertices: self.vertices,
+            origin: self.origin + base,
+            forward: CARGO_FORWARD,
+            right: Vec3::Y.cross(CARGO_FORWARD),
+            ambient: self.ambient,
+        };
+        cargo.cuboid(
+            vec3(-0.108, 0.0, -0.103),
+            vec3(0.108, 0.169, 0.103),
+            WHITE,
+            Some(block),
+        );
+    }
+
     fn quad(&mut self, corners: [Vec3; 4], uvs: [Vec2; 4], colors: [Color; 4]) {
         for i in 0..4 {
             let p = corners[i];
@@ -350,4 +402,145 @@ const fn quad_indices() -> [u16; MAX_QUADS * 6] {
         i += 1;
     }
     indices
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::*;
+    use crate::inventory::{Inventory, Stack};
+    use crate::storage::Cache;
+    use crate::workshop::{Slot, pulse};
+    use crate::world::Realm;
+
+    const ORIGIN: Pos = [0, 0, 0];
+    const REALM: Realm = Realm::Lowlands;
+    const EPSILON: f32 = 0.00001;
+
+    fn detail(vertices: &mut Vec<Vertex>, pos: Pos, facing: Facing) -> Detail<'_> {
+        Detail::at_fixture(vertices, pos, facing, Vec3::ONE)
+    }
+
+    fn stock(count: u16) -> Stack {
+        Stack {
+            block: Block::Stone,
+            count,
+        }
+    }
+
+    fn stocked_runway(facing: Facing, count: u16) -> Machine {
+        let mut machine = Machine::new(MachineKind::Runway, facing);
+        let mut kit = Inventory::default();
+        kit.cursor = Some(stock(count));
+        machine.click(Slot::Output, &mut kit, false);
+        machine
+    }
+
+    #[test]
+    fn cargo_geometry_keeps_standing_scale_across_every_seam() {
+        let mut standing = Vec::new();
+        detail(&mut standing, ORIGIN, Facing::North).cargo(Vec3::Y * CARGO_DECK, Block::Stone);
+        assert_eq!(standing.len(), 24);
+
+        let mut moving = Vec::new();
+        for facing in Facing::ALL {
+            let step = direction(facing);
+            for (from_runway, to_runway) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                for phase in [0.0, 0.35, 0.49, 0.5, 0.51, 0.65, 1.0] {
+                    moving.clear();
+                    let base = cargo_path(Vec3::ZERO, step, from_runway, to_runway, phase);
+                    detail(&mut moving, ORIGIN, facing).cargo(base, Block::Stone);
+                    assert_eq!(moving.len(), standing.len());
+                    for (live, rest) in moving.iter().zip(&standing) {
+                        let relative = live.position - rest.position;
+                        assert!(relative.abs_diff_eq(base - Vec3::Y * CARGO_DECK, EPSILON));
+                        assert_eq!(live.uv, rest.uv);
+                    }
+                    if (0.35..=0.65).contains(&phase) {
+                        assert!(moving.iter().all(|v| v.position.y >= CARGO_DECK));
+                    }
+                    if phase == 0.5 {
+                        let along = |v: &Vertex| (v.position - vec3(0.5, 0.0, 0.5)).dot(step);
+                        assert!(moving.iter().any(|v| along(v) < 0.5));
+                        assert!(moving.iter().any(|v| along(v) > 0.5));
+                    }
+                }
+                let start = cargo_path(Vec3::ZERO, step, from_runway, to_runway, 0.0);
+                let end = cargo_path(Vec3::ZERO, step, from_runway, to_runway, 1.0);
+                for (grounded, base) in [(from_runway, start), (to_runway, end)] {
+                    if grounded {
+                        assert_eq!(base.y, CARGO_DECK);
+                    } else {
+                        assert!(base.y + 0.169 < 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_geometry_joins_side_fed_arrival_to_next_pulse_departure() {
+        let bend = [0, 0, 1];
+        let sink = [-1, 0, 1];
+        let mut cells = BTreeMap::from([
+            (ORIGIN, stocked_runway(Facing::North, 1)),
+            (bend, Machine::new(MachineKind::Runway, Facing::East)),
+        ]);
+        let mut caches = HashMap::from([((REALM, sink), Cache::default())]);
+        let mut arrival = Vec::new();
+        let mut departure = Vec::new();
+
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        assert!(cells[&ORIGIN].empty());
+        cargoes(
+            &mut detail(&mut arrival, ORIGIN, Facing::North),
+            &cells[&ORIGIN],
+            1.0,
+        );
+        cargoes(
+            &mut detail(&mut arrival, bend, Facing::East),
+            &cells[&bend],
+            1.0,
+        );
+        assert_eq!(arrival.len(), 24);
+
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        assert!(cells[&bend].empty());
+        cargoes(
+            &mut detail(&mut departure, bend, Facing::East),
+            &cells[&bend],
+            0.0,
+        );
+        assert_eq!(departure.len(), arrival.len());
+        for (arrived, departing) in arrival.iter().zip(&departure) {
+            assert!(arrived.position.abs_diff_eq(departing.position, EPSILON));
+            assert_eq!(arrived.uv, departing.uv);
+            assert_eq!(arrived.color, departing.color);
+        }
+    }
+
+    #[test]
+    fn cargo_geometry_fits_queued_stock_and_two_transfers_in_one_fixture() {
+        let rear = [0, 0, -1];
+        let front = [0, 0, 1];
+        let mut cells = BTreeMap::from([(ORIGIN, stocked_runway(Facing::North, 2))]);
+        let mut source = Cache::default();
+        source.slots[0] = Some(stock(1));
+        let mut caches =
+            HashMap::from([((REALM, rear), source), ((REALM, front), Cache::default())]);
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        let machine = &cells[&ORIGIN];
+        let mut vertices = Vec::with_capacity(MAX_QUADS * 4);
+        let mut fixture = detail(&mut vertices, ORIGIN, Facing::North);
+        runway(&mut fixture, machine, 0.0);
+        cargoes(&mut fixture, machine, 0.5);
+        assert_eq!(vertices.len(), MAX_QUADS * 4);
+        assert_eq!(
+            usize::from(*QUAD_INDICES.iter().max().unwrap()) + 1,
+            vertices.len()
+        );
+    }
 }

@@ -661,7 +661,11 @@ impl Renderer {
         } = scene;
         let (mut a, ambient) = graded_atmosphere(realm, light);
         let ambient = weather_grade(&mut a, ambient, weather);
-        let fog_band = vec2(24.0, 76.0).lerp(vec2(13.0, 53.0), weather.density);
+        let fog_band = if realm == Realm::Cinderdeep {
+            vec2(27.0, 82.0).lerp(vec2(19.0, 63.0), weather.density)
+        } else {
+            vec2(24.0, 76.0).lerp(vec2(13.0, 53.0), weather.density)
+        };
         let direction = player.direction();
         let eye = player.eye() + Vec3::Y * bob;
         let observer_sky = self.light_at(eye).x;
@@ -797,7 +801,7 @@ fn graded_atmosphere(realm: Realm, light: Light) -> (Atmosphere, Vec3) {
 fn weather_grade(sky: &mut Atmosphere, ambient: Vec3, weather: Weather) -> Vec3 {
     let (haze, terrain) = match weather.kind {
         WeatherKind::Rain => (vec3(0.55, 0.65, 0.68), vec3(0.64, 0.78, 0.84)),
-        WeatherKind::Ash => (vec3(0.49, 0.31, 0.25), vec3(0.81, 0.64, 0.56)),
+        WeatherKind::Ash => (vec3(0.53, 0.42, 0.39), vec3(0.88, 0.74, 0.70)),
         WeatherKind::Spindrift => (vec3(0.66, 0.66, 0.83), vec3(0.77, 0.83, 0.99)),
     };
     let value = weather.density;
@@ -984,6 +988,10 @@ fn mesh_field(region: Region, field: &LightField) -> Vec<Mesh> {
                         1
                     } else if emitting {
                         2
+                    } else if block == Block::Leaves {
+                        3
+                    } else if block == Block::Glaze {
+                        4
                     } else {
                         0
                     };
@@ -1100,8 +1108,12 @@ void main() {
         float ripple = sin(p.x * 2.4 + p.y * 1.4 - Time * 1.25) *
                        cos(p.y * 3.2 - p.x * 0.45 + Time * 0.9);
         ink += vec3(0.045, 0.075, 0.077) * smoothstep(0.5, 0.97, ripple);
-    } else if (material > 1.5) {
+    } else if (material > 1.5 && material < 2.5) {
         ink *= 1.02 + 0.12 * sin(Time * 2.0 + world.x * 0.73 + world.z * 0.61);
+    } else if (material > 2.5 && material < 3.5) {
+        float canopy = 0.5 + 0.5 * sin(world.x * 0.29 + world.y * 0.19) *
+                                      cos(world.z * 0.23 - world.y * 0.3);
+        ink *= mix(vec3(0.80, 0.88, 0.85), vec3(1.13, 1.09, 0.97), canopy);
     }
     float sky = light.y;
     vec3 grade = mix(ShadowAmbient, Ambient, sky);
@@ -1109,8 +1121,10 @@ void main() {
     vec3 cool = light.w * vec3(0.45, 0.86, 1.15);
     vec3 local = max(warm, cool) + 0.25 * min(warm, cool);
     grade = max(grade, local);
-    if (material > 1.5) {
+    if (material > 1.5 && material < 2.5) {
         grade = mix(grade, vec3(1.0), 0.82);
+    } else if (material > 3.5) {
+        grade = max(grade, vec3(0.34, 0.55, 0.68));
     }
     float d = distance(world, Eye);
     if (CarriedLamp > 0.5) {

@@ -1,6 +1,6 @@
 use crate::inventory::{
-    BELT, Inventory, SLOTS, SpreadMode, Stack, click_stack, gather_stack, move_stack, spread_stack,
-    valid_stack,
+    BELT, Inventory, SLOTS, SpreadMode, Stack, StockTransfer, click_stack, gather_stack,
+    move_stack, spread_stack, valid_stack,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,16 +26,20 @@ impl Cache {
         }
     }
 
-    pub fn take_to_kit(&mut self, kit: &mut Inventory, slot: usize) {
-        if let Some(source) = self.slots.get_mut(slot) {
-            move_stack(source, &mut kit.slots);
-        }
+    pub fn take_to_kit(&mut self, kit: &mut Inventory, slot: usize) -> StockTransfer {
+        self.slots
+            .get_mut(slot)
+            .map_or(StockTransfer::Empty, |source| {
+                move_stack(source, &mut kit.slots)
+            })
     }
 
-    pub fn store_from_kit(&mut self, kit: &mut Inventory, slot: usize) {
-        if let Some(source) = kit.slots.get_mut(slot) {
-            move_stack(source, &mut self.slots);
-        }
+    pub fn store_from_kit(&mut self, kit: &mut Inventory, slot: usize) -> StockTransfer {
+        kit.slots
+            .get_mut(slot)
+            .map_or(StockTransfer::Empty, |source| {
+                move_stack(source, &mut self.slots)
+            })
     }
 
     pub fn spread(
@@ -202,18 +206,33 @@ mod tests {
         kit.slots[kit_slot] = stack(Block::Stone, 5);
         let before = totals(&cache, &kit);
 
-        cache.store_from_kit(&mut kit, kit_slot);
+        assert_eq!(
+            cache.store_from_kit(&mut kit, kit_slot),
+            StockTransfer::Moved {
+                count: 2,
+                remaining: 3
+            },
+        );
         assert_eq!(cache.slots[cache_slot], stack(Block::Stone, 64));
         assert_eq!(kit.slots[kit_slot], stack(Block::Stone, 3));
         assert_eq!(totals(&cache, &kit), before);
 
         let full_cache = cache.clone();
         let kit_slots = kit.slots;
-        cache.store_from_kit(&mut kit, kit_slot);
+        assert_eq!(
+            cache.store_from_kit(&mut kit, kit_slot),
+            StockTransfer::NoRoom,
+        );
         assert_eq!(cache, full_cache);
         assert_eq!(kit.slots, kit_slots);
 
-        cache.take_to_kit(&mut kit, cache_slot);
+        assert_eq!(
+            cache.take_to_kit(&mut kit, cache_slot),
+            StockTransfer::Moved {
+                count: 61,
+                remaining: 3
+            },
+        );
         assert_eq!(kit.slots[kit_slot], stack(Block::Stone, 64));
         assert_eq!(cache.slots[cache_slot], stack(Block::Stone, 3));
         assert_eq!(kit.cursor, stack(Block::Stone, 3));
@@ -221,7 +240,10 @@ mod tests {
 
         let full_cache = cache.clone();
         let kit_slots = kit.slots;
-        cache.take_to_kit(&mut kit, cache_slot);
+        assert_eq!(
+            cache.take_to_kit(&mut kit, cache_slot),
+            StockTransfer::NoRoom,
+        );
         assert_eq!(cache, full_cache);
         assert_eq!(kit.slots, kit_slots);
         assert!(cache.valid());

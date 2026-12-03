@@ -1,6 +1,6 @@
 use crate::inventory::{
-    BELT, Inventory, SLOTS, SpreadMode, Stack, click_stack, gather_stack, insert_into, move_stack,
-    spread_stack, valid_stack,
+    BELT, Inventory, SLOTS, SpreadMode, Stack, StockTransfer, click_stack, gather_stack,
+    insert_into, move_stack, spread_stack, valid_stack,
 };
 use crate::storage::Cache;
 use crate::world::{Block, Pos, Realm};
@@ -136,7 +136,22 @@ pub struct Machine {
     output: Option<Stack>,
     elapsed: u8,
     #[serde(skip)]
-    throughput: bool,
+    sent: Option<CargoSend>,
+    #[serde(skip)]
+    received: Option<CargoReceipt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CargoSend {
+    pub block: Block,
+    pub facing: Facing,
+    pub to_runway: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CargoReceipt {
+    block: Block,
+    cache_facing: Option<Facing>,
 }
 
 impl Machine {
@@ -149,7 +164,8 @@ impl Machine {
             fuel: None,
             output: None,
             elapsed: 0,
-            throughput: false,
+            sent: None,
+            received: None,
         }
     }
 
@@ -207,7 +223,25 @@ impl Machine {
 
     /// Whether this machine sent or received an item during the latest pulse.
     pub fn throughput(&self) -> bool {
-        self.throughput
+        self.sent.is_some() || self.received.is_some()
+    }
+
+    pub(crate) fn sent_cargo(&self) -> Option<CargoSend> {
+        self.sent
+    }
+
+    pub(crate) fn pulled_cargo(&self) -> Option<(Block, Facing)> {
+        let receipt = self.received?;
+        Some((receipt.block, receipt.cache_facing?))
+    }
+
+    /// Runway stock already at rest. The latest arrival is drawn along its route.
+    pub(crate) fn queued_cargo(&self) -> Option<Block> {
+        let stack = self.output?;
+        let arriving = self
+            .received
+            .is_some_and(|receipt| receipt.block == stack.block);
+        (stack.count > u16::from(arriving)).then_some(stack.block)
     }
 
     pub fn progress(&self) -> f32 {
@@ -230,27 +264,41 @@ impl Machine {
         self.reset_if_feed_changed(input);
     }
 
-    pub fn store_from_kit(&mut self, index: usize, kit: &mut Inventory) {
+    pub fn store_from_kit(&mut self, index: usize, kit: &mut Inventory) -> StockTransfer {
         let Some(source) = kit.slots.get_mut(index) else {
-            return;
+            return StockTransfer::Empty;
         };
         let Some(stack) = *source else {
-            return;
+            return StockTransfer::Empty;
         };
         let slot = match self.kind {
             MachineKind::Runway => Slot::Output,
             MachineKind::Kiln if is_fuel(stack.block) => Slot::Fuel,
             MachineKind::Kiln => Slot::Feed,
         };
-        if self.accepts(slot, stack.block) {
-            move_stack(source, std::slice::from_mut(self.slot_mut(slot)));
+        if let Some(reason) = self.deposit_rejection(slot, stack.block) {
+            return StockTransfer::Rejected(reason);
         }
+        move_stack(source, std::slice::from_mut(self.slot_mut(slot)))
     }
 
-    pub fn take_to_kit(&mut self, slot: Slot, kit: &mut Inventory) {
+    pub fn take_to_kit(&mut self, slot: Slot, kit: &mut Inventory) -> StockTransfer {
         let input = self.feed.map(|stack| stack.block);
-        move_stack(self.slot_mut(slot), &mut kit.slots);
+        let result = move_stack(self.slot_mut(slot), &mut kit.slots);
         self.reset_if_feed_changed(input);
+        result
+    }
+
+    pub(crate) fn deposit_rejection(&self, slot: Slot, block: Block) -> Option<&'static str> {
+        if self.accepts(slot, block) {
+            return None;
+        }
+        Some(match (self.kind, slot) {
+            (MachineKind::Runway, _) => "Cargo must match the runway filter",
+            (MachineKind::Kiln, Slot::Feed) => "Feed requires a material with a firing recipe",
+            (MachineKind::Kiln, Slot::Fuel) => "Fuel accepts Log, Boards or Ember",
+            (MachineKind::Kiln, Slot::Output) => "Output only allows withdrawals",
+        })
     }
 
     pub fn spread(
@@ -336,7 +384,7 @@ impl Machine {
         self.kind != MachineKind::Runway || self.facing.neighbor(at, 1) != Some(from)
     }
 
-    fn receive(&mut self, at: Pos, from: Pos, block: Block) -> bool {
+    fn receive(&mut self, at: Pos, from: Pos, block: Block, from_cache: bool) -> bool {
         if !self.can_receive_from(at, from) {
             return false;
         }
@@ -353,7 +401,10 @@ impl Machine {
             return false;
         };
         *target = Some(merged);
-        self.throughput = true;
+        self.received = Some(CargoReceipt {
+            block,
+            cache_facing: from_cache.then_some(self.facing),
+        });
         true
     }
 
@@ -483,7 +534,8 @@ pub fn pulse(
 ) -> bool {
     let mut changed = false;
     for machine in cells.values_mut() {
-        machine.throughput = false;
+        machine.sent = None;
+        machine.received = None;
         changed |= machine.fire();
     }
 
@@ -498,22 +550,28 @@ pub fn pulse(
     let mut received_machines = HashSet::new();
     let mut received_caches = HashSet::new();
     for (from, to, block) in sends {
-        if let Some(target) = cells.get_mut(&to) {
-            if received_machines.contains(&to) || !target.receive(to, from, block) {
+        let to_runway = if let Some(target) = cells.get_mut(&to) {
+            if received_machines.contains(&to) || !target.receive(to, from, block, false) {
                 continue;
             }
             received_machines.insert(to);
+            target.kind == MachineKind::Runway
         } else if let Some(cache) = caches.get_mut(&(realm, to)) {
             if insert_into(&mut cache.slots, block, 1) != 0 {
                 continue;
             }
             received_caches.insert(to);
+            false
         } else {
             continue;
-        }
+        };
         let sender = cells.get_mut(&from).expect("known sender");
         remove_one(&mut sender.output);
-        sender.throughput = true;
+        sender.sent = Some(CargoSend {
+            block,
+            facing: sender.facing,
+            to_runway,
+        });
         changed = true;
     }
 
@@ -533,7 +591,7 @@ pub fn pulse(
         for slot in &mut cache.slots {
             if let Some(stack) = *slot
                 && valid_stack(stack)
-                && machine.receive(pos, behind, stack.block)
+                && machine.receive(pos, behind, stack.block, true)
             {
                 remove_one(slot);
                 changed = true;
@@ -585,6 +643,113 @@ mod tests {
             *totals.entry(stack.block).or_default() += u32::from(stack.count);
         }
         totals
+    }
+
+    #[test]
+    fn cargo_records_the_last_cache_pull_and_send_for_one_pulse() {
+        for facing in Facing::ALL {
+            let front = facing.neighbor(ORIGIN, 1).unwrap();
+            let rear = facing.neighbor(ORIGIN, -1).unwrap();
+            let mut cells = BTreeMap::from([(ORIGIN, runway(facing, None))]);
+            let mut source = Cache::default();
+            source.slots[0] = stack(Block::Stone, 1);
+            let mut caches =
+                HashMap::from([((REALM, rear), source), ((REALM, front), Cache::default())]);
+            let before = totals(&cells, &caches);
+
+            assert!(pulse(REALM, &mut cells, &mut caches));
+            assert!(caches[&(REALM, rear)].is_empty());
+            assert_eq!(cells[&ORIGIN].pulled_cargo(), Some((Block::Stone, facing)));
+            assert_eq!(cells[&ORIGIN].queued_cargo(), None);
+            assert_eq!(cells[&ORIGIN].sent_cargo(), None);
+
+            let saved = serde_json::to_value(&cells[&ORIGIN]).unwrap();
+            let stationary = serde_json::to_value(runway(facing, stack(Block::Stone, 1))).unwrap();
+            assert_eq!(saved, stationary);
+            let restored: Machine = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.pulled_cargo(), None);
+            assert_eq!(restored.queued_cargo(), Some(Block::Stone));
+            assert!(!restored.throughput());
+
+            assert!(pulse(REALM, &mut cells, &mut caches));
+            assert!(cells[&ORIGIN].empty());
+            assert_eq!(cells[&ORIGIN].pulled_cargo(), None);
+            assert_eq!(
+                cells[&ORIGIN].sent_cargo(),
+                Some(CargoSend {
+                    block: Block::Stone,
+                    facing,
+                    to_runway: false,
+                })
+            );
+            assert_eq!(caches[&(REALM, front)].slots[0], stack(Block::Stone, 1));
+            assert_eq!(totals(&cells, &caches), before);
+
+            let saved = serde_json::to_value(&cells[&ORIGIN]).unwrap();
+            assert_eq!(saved, serde_json::to_value(runway(facing, None)).unwrap());
+            let restored: Machine = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.sent_cargo(), None);
+            assert!(!restored.throughput());
+
+            assert!(!pulse(REALM, &mut cells, &mut caches));
+            assert_eq!(cells[&ORIGIN].sent_cargo(), None);
+            assert!(!cells[&ORIGIN].throughput());
+        }
+    }
+
+    #[test]
+    fn cargo_distinguishes_a_side_fed_relay_from_blocked_queued_stock() {
+        let side = [0, 0, 1];
+        let sink = [1, 0, 0];
+        let mut cells = BTreeMap::from([
+            (ORIGIN, runway(Facing::West, stack(Block::Stone, 1))),
+            (side, runway(Facing::South, stack(Block::Brick, 2))),
+        ]);
+        let mut caches = HashMap::from([((REALM, sink), Cache::default())]);
+        let before = totals(&cells, &caches);
+
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        assert_eq!(
+            cells[&ORIGIN].sent_cargo(),
+            Some(CargoSend {
+                block: Block::Stone,
+                facing: Facing::West,
+                to_runway: false,
+            })
+        );
+        assert_eq!(cells[&ORIGIN].stack(Slot::Output), stack(Block::Brick, 1));
+        assert_eq!(cells[&ORIGIN].queued_cargo(), None);
+        assert_eq!(cells[&ORIGIN].pulled_cargo(), None);
+        assert_eq!(
+            cells[&side].sent_cargo(),
+            Some(CargoSend {
+                block: Block::Brick,
+                facing: Facing::South,
+                to_runway: true,
+            })
+        );
+        assert_eq!(cells[&side].queued_cargo(), Some(Block::Brick));
+        assert_eq!(totals(&cells, &caches), before);
+
+        caches
+            .get_mut(&(REALM, sink))
+            .unwrap()
+            .slots
+            .fill(stack(Block::Stone, 64));
+        let before = totals(&cells, &caches);
+        assert!(pulse(REALM, &mut cells, &mut caches));
+        assert_eq!(cells[&ORIGIN].sent_cargo(), None);
+        assert_eq!(cells[&ORIGIN].queued_cargo(), Some(Block::Brick));
+        assert_eq!(cells[&ORIGIN].stack(Slot::Output), stack(Block::Brick, 2));
+        assert!(cells[&ORIGIN].throughput());
+        assert!(cells[&side].empty());
+        assert_eq!(cells[&side].sent_cargo().unwrap().block, Block::Brick);
+        assert_eq!(totals(&cells, &caches), before);
+
+        assert!(!pulse(REALM, &mut cells, &mut caches));
+        assert!(!cells[&ORIGIN].throughput());
+        assert_eq!(cells[&ORIGIN].queued_cargo(), Some(Block::Brick));
+        assert_eq!(cells[&side].sent_cargo(), None);
     }
 
     #[test]
@@ -1104,9 +1269,24 @@ mod tests {
         stock.slots[2] = stack(Block::Clay, 4);
         stock.slots[3] = stack(Block::Log, 3);
         stock.slots[4] = stack(Block::Chalk, 2);
-        for index in 2..=4 {
-            machine.store_from_kit(index, &mut stock);
-        }
+        assert_eq!(
+            machine.store_from_kit(2, &mut stock),
+            StockTransfer::Moved {
+                count: 1,
+                remaining: 3
+            },
+        );
+        assert_eq!(
+            machine.store_from_kit(3, &mut stock),
+            StockTransfer::Moved {
+                count: 3,
+                remaining: 0
+            },
+        );
+        assert_eq!(
+            machine.store_from_kit(4, &mut stock),
+            StockTransfer::Rejected("Feed requires a material with a firing recipe"),
+        );
         assert_eq!(machine.feed, stack(Block::Clay, 64));
         assert_eq!(stock.slots[2], stack(Block::Clay, 3));
         assert_eq!(machine.fuel, stack(Block::Log, 3));
