@@ -10,6 +10,7 @@ mod player;
 mod render;
 mod review;
 mod session;
+mod stock_ui;
 mod storage;
 mod ui;
 mod vitals;
@@ -50,6 +51,8 @@ const HELP: &str = "Brackenwake
   --capture DIRECTORY    Record the reproducible review route in a fresh expedition
   --capture-terrain DIRECTORY
                         Record exploration, weather, and wildlife in all three realms
+  --capture-kit DIRECTORY
+                        Record crafting, stock transfers, tools, and building finishes
   --encoder FFMPEG       Encode the capture route to H.264 video using this executable
   --benchmark PATH      Write timings for 720 warmed frames across the three realms
   --benchmark-route PATH
@@ -58,6 +61,7 @@ const HELP: &str = "Brackenwake
                         Measure an operating cache, runway and kiln circuit
   --benchmark-terrain PATH
                         Compare clear conditions with peak weather across the realms
+  --benchmark-kit PATH  Compare bounded and descending batch crafting costs
   --help                 Print these arguments";
 
 struct Options {
@@ -71,6 +75,7 @@ struct Options {
 enum Capture {
     Expedition,
     LivingTerrain,
+    FieldKit,
 }
 
 enum Benchmark {
@@ -78,6 +83,7 @@ enum Benchmark {
     Traversal,
     Workshop,
     LivingTerrain,
+    FieldKit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,14 +120,14 @@ fn options() -> Result<Option<Options>, String> {
                     .ok_or("seed must be an unsigned integer")?
             }
             "--save" => options.save = value()?.into(),
-            "--capture" | "--capture-terrain" => {
+            "--capture" | "--capture-terrain" | "--capture-kit" => {
                 if options.capture.is_some() {
                     return Err("select one capture mode".into());
                 }
-                let mode = if flag == "--capture" {
-                    Capture::Expedition
-                } else {
-                    Capture::LivingTerrain
+                let mode = match flag {
+                    "--capture-terrain" => Capture::LivingTerrain,
+                    "--capture-kit" => Capture::FieldKit,
+                    _ => Capture::Expedition,
                 };
                 options.capture = Some((mode, value()?.into()));
             }
@@ -129,7 +135,8 @@ fn options() -> Result<Option<Options>, String> {
             "--benchmark"
             | "--benchmark-route"
             | "--benchmark-workshop"
-            | "--benchmark-terrain" => {
+            | "--benchmark-terrain"
+            | "--benchmark-kit" => {
                 if options.benchmark.is_some() {
                     return Err("select one benchmarking mode".into());
                 }
@@ -137,6 +144,7 @@ fn options() -> Result<Option<Options>, String> {
                     "--benchmark-route" => Benchmark::Traversal,
                     "--benchmark-workshop" => Benchmark::Workshop,
                     "--benchmark-terrain" => Benchmark::LivingTerrain,
+                    "--benchmark-kit" => Benchmark::FieldKit,
                     _ => Benchmark::Warmed,
                 };
                 options.benchmark = Some((mode, value()?.into()));
@@ -230,6 +238,7 @@ async fn run(game: Expedition, settings: Options) {
             Capture::LivingTerrain => {
                 review::record_terrain(&mut state, &atlas, &dir, encoder).await
             }
+            Capture::FieldKit => review::record_kit(&mut state, &atlas, &dir, encoder).await,
         };
         if let Err(error) = recording {
             eprintln!("Capture failed: {error}");
@@ -243,6 +252,7 @@ async fn run(game: Expedition, settings: Options) {
             Benchmark::Traversal => review::benchmark_route(&mut state, &atlas, &path).await,
             Benchmark::Workshop => review::benchmark_workshop(&mut state, &atlas, &path).await,
             Benchmark::LivingTerrain => review::benchmark_terrain(&mut state, &atlas, &path).await,
+            Benchmark::FieldKit => review::benchmark_kit(&path),
         };
         if let Err(error) = report {
             eprintln!("Benchmark failed: {error}");
@@ -406,6 +416,7 @@ async fn run(game: Expedition, settings: Options) {
             panel = None;
             state.notify("Fixture is out of reach", elapsed);
         }
+        stock_ui::activate(panel);
         state.draw(
             &atlas,
             elapsed,
@@ -695,10 +706,14 @@ impl Live {
                 }
             }
             Panel::Trestle(_) => {
-                if let Some(tool) = ui::forge(&self.game.equipment, &self.game.inventory, atlas)
-                    && self.game.forge(tool)
-                {
-                    self.notify(format!("Fitted {}", tool.name()), time);
+                match ui::forge(&self.game.equipment, &self.game.inventory, atlas) {
+                    Some(ui::TrestleAction::Fit(tool)) if self.game.forge(tool) => {
+                        self.notify(format!("Fitted {}", tool.name()), time);
+                    }
+                    Some(ui::TrestleAction::Draw(tool)) if self.game.equipment.select(tool) => {
+                        self.notify(format!("Drew {}", tool.name()), time);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -997,7 +1012,7 @@ impl Live {
                 self.notify(message, now);
             }
         } else {
-            ui::reset_field_kit_pointer();
+            ui::blur_recipe_search();
         }
     }
 

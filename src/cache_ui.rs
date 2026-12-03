@@ -2,7 +2,8 @@ use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::inventory::{BELT, Inventory, SLOTS, Stack};
-use crate::storage::Cache;
+use crate::stock_ui::{self, Action};
+use crate::storage::{CACHE_SLOTS, Cache};
 
 const CYPRESS: Color = Color::new(0.054, 0.091, 0.079, 0.98);
 const SPRUCE: Color = Color::new(0.091, 0.146, 0.126, 1.0);
@@ -33,6 +34,21 @@ enum Pocket {
 }
 
 impl Pocket {
+    fn index(self) -> usize {
+        match self {
+            Self::Kit(index) => index,
+            Self::Cache(index) => SLOTS + index,
+        }
+    }
+
+    fn at(index: usize) -> Option<Self> {
+        if index < SLOTS {
+            Some(Self::Kit(index))
+        } else {
+            (index < SLOTS + CACHE_SLOTS).then_some(Self::Cache(index - SLOTS))
+        }
+    }
+
     fn rect(self) -> Rect {
         match self {
             Self::Kit(index) if index < BELT => {
@@ -181,11 +197,27 @@ pub fn draw(kit: &mut Inventory, cache: &mut Cache, atlas: &Atlas) {
     let hovered = pockets
         .clone()
         .find(|pocket| pocket.rect().contains(pointer));
-    let left = is_mouse_button_pressed(MouseButton::Left);
-    let right = is_mouse_button_pressed(MouseButton::Right);
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-    if let Some(pocket) = hovered.filter(|_| left || right) {
-        pocket.click(kit, cache, shift, right && !left);
+    let active = hovered.map(|pocket| (pocket.index(), pocket.stack(kit, cache).is_some()));
+    match stock_ui::action(active, kit.cursor.is_some(), crate::pressed_belt_slot()) {
+        Action::Click { pocket, split } => {
+            if let Some(pocket) = Pocket::at(pocket) {
+                pocket.click(kit, cache, false, split);
+            }
+        }
+        Action::Transfer(pocket) => {
+            if let Some(pocket) = Pocket::at(pocket) {
+                pocket.click(kit, cache, true, false);
+            }
+        }
+        Action::Belt { pocket, slot } => match pocket.and_then(Pocket::at) {
+            Some(Pocket::Kit(index)) => kit.swap_with_belt(index, slot),
+            Some(Pocket::Cache(index)) => cache.swap_with_belt(kit, index, slot),
+            None => kit.selected = slot,
+        },
+        Action::Gather(pocket) => cache.collect_held(kit, pocket >= SLOTS),
+        Action::Spread(drag) => cache.spread(kit, drag.pockets(), drag.mode()),
+        Action::None | Action::Pending => {}
     }
 
     draw_rectangle(
@@ -203,7 +235,7 @@ pub fn draw(kit: &mut Inventory, cache: &mut Cache, atlas: &Atlas) {
             pocket,
             pocket.stack(kit, cache),
             pocket == Pocket::Kit(kit.selected),
-            hovered == Some(pocket),
+            hovered == Some(pocket) || stock_ui::visited(pocket.index()),
         );
     }
     draw_readout(c, kit, cache, hovered, shift);
@@ -232,6 +264,13 @@ fn draw_frame(c: Canvas, kit: &Inventory, cache: &Cache) {
     c.control(764.0, 24.0, "Esc / E", "Close");
 
     c.text("Field Kit", KIT_X, 102.0, 23, PARCHMENT);
+    c.right(
+        "Drag to spread / Double-click to gather",
+        KIT_RIGHT,
+        101.0,
+        15,
+        MUTED,
+    );
     c.line(KIT_X, 110.0, KIT_RIGHT, 110.0, RULE);
     c.text("BELT", KIT_X, 129.0, 16, AMBER);
     c.right(
@@ -260,12 +299,8 @@ fn draw_frame(c: Canvas, kit: &Inventory, cache: &Cache) {
 
     c.control(KIT_X, 477.0, "LMB", "Pick up / Place");
     c.control(242.0, 477.0, "RMB", "Split / Place one");
-    c.control(
-        470.0,
-        477.0,
-        "Shift+Click",
-        "Transfer between kit and cache",
-    );
+    c.control(470.0, 477.0, "Shift+Click", "Transfer");
+    c.control(694.0, 477.0, "1-8", "Swap / Select");
 }
 
 fn pocket_count(slots: &[Option<Stack>]) -> String {

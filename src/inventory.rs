@@ -12,11 +12,13 @@ pub struct Stack {
     pub count: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Inventory {
     pub slots: [Option<Stack>; SLOTS],
     pub selected: usize,
     pub cursor: Option<Stack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_recipes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub enum SpreadMode {
 }
 
 pub struct Recipe {
+    pub id: &'static str,
     pub name: &'static str,
     pub inputs: &'static [(Block, u16)],
     pub output: Stack,
@@ -40,6 +43,7 @@ pub enum CraftAvailability {
 
 pub const RECIPES: &[Recipe] = &[
     Recipe {
+        id: "saw-boards",
         name: "Saw boards",
         inputs: &[(Block::Log, 1)],
         output: Stack {
@@ -48,6 +52,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "cut-slate",
         name: "Cut slate",
         inputs: &[(Block::Stone, 2)],
         output: Stack {
@@ -56,6 +61,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "fire-bricks",
         name: "Fire bricks",
         inputs: &[(Block::Clay, 2), (Block::Log, 1)],
         output: Stack {
@@ -64,6 +70,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "make-lamp",
         name: "Make a lamp",
         inputs: &[(Block::Boards, 1), (Block::Ember, 1)],
         output: Stack {
@@ -72,6 +79,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "assemble-waypost",
         name: "Assemble a waypost",
         inputs: &[(Block::Log, 1), (Block::Boards, 4), (Block::Stone, 2)],
         output: Stack {
@@ -80,6 +88,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "build-trestle",
         name: "Build a trestle",
         inputs: &[(Block::Boards, 6), (Block::Stone, 2)],
         output: Stack {
@@ -88,6 +97,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "join-cache",
         name: "Join a supply cache",
         inputs: &[(Block::Boards, 5), (Block::Stone, 2)],
         output: Stack {
@@ -96,6 +106,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "copper-runways",
         name: "Build copper runways",
         inputs: &[(Block::Boards, 2), (Block::Slate, 1)],
         output: Stack {
@@ -104,6 +115,7 @@ pub const RECIPES: &[Recipe] = &[
         },
     },
     Recipe {
+        id: "assemble-kiln",
         name: "Assemble a draft kiln",
         inputs: &[(Block::Stone, 4), (Block::Brick, 2), (Block::Lamp, 1)],
         output: Stack {
@@ -111,15 +123,56 @@ pub const RECIPES: &[Recipe] = &[
             count: 1,
         },
     },
+    Recipe {
+        id: "weave-reed-mat",
+        name: "Weave reed mats",
+        inputs: &[(Block::Bloom, 2), (Block::Boards, 1)],
+        output: Stack {
+            block: Block::ReedMat,
+            count: 3,
+        },
+    },
+    Recipe {
+        id: "dress-rift-paver",
+        name: "Dress rift pavers",
+        inputs: &[(Block::Basalt, 2), (Block::Slate, 1)],
+        output: Stack {
+            block: Block::RiftPaver,
+            count: 3,
+        },
+    },
+    Recipe {
+        id: "compose-chalk-mosaic",
+        name: "Lay chalk mosaics",
+        inputs: &[(Block::Chalk, 2), (Block::Glaze, 1)],
+        output: Stack {
+            block: Block::ChalkMosaic,
+            count: 3,
+        },
+    },
+    Recipe {
+        id: "press-marbled-brick",
+        name: "Press marbled bricks",
+        inputs: &[(Block::Brick, 2), (Block::Chalk, 1), (Block::Clay, 1)],
+        output: Stack {
+            block: Block::MarbledBrick,
+            count: 4,
+        },
+    },
+    Recipe {
+        id: "stamp-copper-facet",
+        name: "Stamp copper facets",
+        inputs: &[(Block::Runway, 1), (Block::CinderBrick, 1)],
+        output: Stack {
+            block: Block::CopperFacet,
+            count: 2,
+        },
+    },
 ];
 
 impl Inventory {
     pub fn starter() -> Self {
-        let mut inventory = Self {
-            slots: [None; SLOTS],
-            selected: 0,
-            cursor: None,
-        };
+        let mut inventory = Self::default();
         inventory.insert(Block::Boards, 16);
         inventory.insert(Block::Stone, 12);
         inventory.insert(Block::Lamp, 4);
@@ -152,45 +205,8 @@ impl Inventory {
     }
 
     /// Distribute held items across the compatible pockets in the order visited.
-    pub fn spread(&mut self, visited: &[usize], mode: SpreadMode) {
-        let Some(held) = self.cursor.filter(|&stack| valid_stack(stack)) else {
-            return;
-        };
-        let mut targets = [0; SLOTS];
-        let mut used = [false; SLOTS];
-        let mut count = 0;
-        for &index in visited {
-            if let Some(target) = self.slots.get(index)
-                && !used[index]
-                && target.is_none_or(|stack| stack.block == held.block && stack.count < MAX_STACK)
-            {
-                targets[count] = index;
-                used[index] = true;
-                count += 1;
-            }
-        }
-        let rounds = match mode {
-            SpreadMode::Evenly => held.count,
-            SpreadMode::OnePerPocket => 1,
-        };
-        let mut remaining = held.count;
-        for _ in 0..rounds {
-            let at_start = remaining;
-            for &index in &targets[..count] {
-                let quantity = self.slots[index].map_or(0, |stack| stack.count);
-                if quantity < MAX_STACK {
-                    self.slots[index] = stack_with_count(held.block, quantity + 1);
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-            if remaining == 0 || remaining == at_start {
-                break;
-            }
-        }
-        self.cursor = stack_with_count(held.block, remaining);
+    pub fn spread(&mut self, visited: impl IntoIterator<Item = usize>, mode: SpreadMode) {
+        spread_stack(&mut self.slots, &mut self.cursor, visited, mode);
     }
 
     /// Move to the opposite section, keeping any remainder in its source slot.
@@ -214,17 +230,7 @@ impl Inventory {
 
     /// Gather matching materials in pocket order without disturbing other stacks.
     pub fn collect_held(&mut self) {
-        let Some(held) = self.cursor else {
-            return;
-        };
-        for slot in &mut self.slots {
-            if slot.is_some_and(|stack| stack.block == held.block) {
-                move_stack(slot, std::slice::from_mut(&mut self.cursor));
-            }
-            if self.cursor.is_some_and(|stack| stack.count == MAX_STACK) {
-                break;
-            }
-        }
+        gather_stack(&mut self.cursor, &mut self.slots);
     }
 
     /// Craft one batch using the inventory slots for both ingredients and output.
@@ -239,21 +245,78 @@ impl Inventory {
         Some(output)
     }
 
-    /// Search largest first. Smaller requests can leave all ingredient slots occupied.
     pub fn craft_maximum(&mut self, recipe: &Recipe) -> Option<u16> {
-        let mut upper = MAX_INVENTORY_ITEMS.checked_div(recipe.output.count)?;
-        for &(block, _) in recipe.inputs {
-            let needed = recipe
-                .inputs
-                .iter()
-                .filter(|(item, _)| *item == block)
-                .try_fold(0_u16, |total, &(_, count)| total.checked_add(count))?;
-            upper = upper.min(self.owned(block).checked_div(needed)?);
+        self.craft_quantity(recipe, self.maximum_batches(recipe)?)
+    }
+
+    /// Count capacity at each stack boundary before doing a single inventory write.
+    pub fn maximum_batches(&self, recipe: &Recipe) -> Option<u16> {
+        let output = recipe.output.block;
+        if matches!(output, Block::Air | Block::Anchor) {
+            return None;
         }
-        for batches in (1..=upper).rev() {
-            if let Some(output) = self.craft_quantity(recipe, batches) {
-                return Some(output);
+        let per_batch = recipe.output.count;
+        let mut upper = MAX_INVENTORY_ITEMS.checked_div(per_batch)?;
+        let mut costs = [0_u16; Block::ALL.len()];
+        for &(block, needed) in recipe.inputs {
+            if matches!(block, Block::Air | Block::Anchor) || needed == 0 {
+                return None;
             }
+            let cost = &mut costs[block as usize];
+            *cost = cost.checked_add(needed)?;
+        }
+        let base_room: u16 = self
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                None => MAX_STACK,
+                Some(stack) if stack.block == output => MAX_STACK.saturating_sub(stack.count),
+                Some(_) => 0,
+            })
+            .sum();
+        let mut released_at = [0; SLOTS];
+        let mut released_count = 0;
+        for (block, needed) in Block::ALL
+            .into_iter()
+            .zip(costs)
+            .filter(|(_, cost)| *cost != 0)
+        {
+            let mut stacks = [0; SLOTS];
+            let mut count = 0;
+            for stack in self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|slot| slot.block == block)
+            {
+                stacks[count] = stack.count;
+                count += 1;
+            }
+            let amounts = &mut stacks[..count];
+            let available: u16 = amounts.iter().sum();
+            upper = upper.min(available / needed);
+            if block == output {
+                continue;
+            }
+            amounts.sort_unstable();
+            let mut spent = 0;
+            for &amount in amounts.iter() {
+                spent += amount;
+                released_at[released_count] = spent.div_ceil(needed);
+                released_count += 1;
+            }
+        }
+        let released_at = &mut released_at[..released_count];
+        released_at.sort_unstable();
+        while upper > 0 {
+            let cleared = released_at.partition_point(|&batches| batches <= upper) as u16;
+            let room = base_room + cleared * MAX_STACK + costs[output as usize] * upper;
+            let room_limit = room / per_batch;
+            if room_limit >= upper {
+                return Some(upper);
+            }
+            // Fewer batches never release more room, so the gap cannot contain a fit.
+            upper = room_limit;
         }
         None
     }
@@ -292,8 +355,24 @@ impl Inventory {
         true
     }
 
+    pub fn pinned(&self, recipe: &Recipe) -> bool {
+        self.pinned_recipes.iter().any(|id| id == recipe.id)
+    }
+
+    pub fn toggle_pin(&mut self, recipe: &Recipe) {
+        if let Some(index) = self.pinned_recipes.iter().position(|id| id == recipe.id) {
+            self.pinned_recipes.remove(index);
+        } else if RECIPES.iter().any(|entry| entry.id == recipe.id) {
+            self.pinned_recipes.push(recipe.id.into());
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         self.selected < BELT
+            && self.pinned_recipes.iter().enumerate().all(|(index, id)| {
+                RECIPES.iter().any(|recipe| recipe.id == id)
+                    && !self.pinned_recipes[..index].contains(id)
+            })
             && self
                 .slots
                 .iter()
@@ -341,6 +420,66 @@ impl Inventory {
             }
         }
         Some(slots)
+    }
+}
+
+pub(crate) fn spread_stack<const N: usize>(
+    slots: &mut [Option<Stack>; N],
+    cursor: &mut Option<Stack>,
+    visited: impl IntoIterator<Item = usize>,
+    mode: SpreadMode,
+) {
+    let Some(held) = cursor.filter(|&stack| valid_stack(stack)) else {
+        return;
+    };
+    let mut targets = [0; N];
+    let mut used = [false; N];
+    let mut count = 0;
+    for index in visited {
+        if let Some(target) = slots.get(index)
+            && !used[index]
+            && target.is_none_or(|stack| stack.block == held.block && stack.count < MAX_STACK)
+        {
+            targets[count] = index;
+            used[index] = true;
+            count += 1;
+        }
+    }
+    let rounds = match mode {
+        SpreadMode::Evenly => held.count,
+        SpreadMode::OnePerPocket => 1,
+    };
+    let mut remaining = held.count;
+    for _ in 0..rounds {
+        let at_start = remaining;
+        for &index in &targets[..count] {
+            let quantity = slots[index].map_or(0, |stack| stack.count);
+            if quantity < MAX_STACK {
+                slots[index] = stack_with_count(held.block, quantity + 1);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining == 0 || remaining == at_start {
+            break;
+        }
+    }
+    *cursor = stack_with_count(held.block, remaining);
+}
+
+pub(crate) fn gather_stack(cursor: &mut Option<Stack>, slots: &mut [Option<Stack>]) {
+    let Some(held) = cursor.filter(|&stack| valid_stack(stack)) else {
+        return;
+    };
+    for slot in slots {
+        if cursor.is_some_and(|stack| stack.count == MAX_STACK) {
+            break;
+        }
+        if slot.is_some_and(|stack| stack.block == held.block) {
+            move_stack(slot, std::slice::from_mut(cursor));
+        }
     }
 }
 
@@ -413,11 +552,7 @@ mod tests {
     use super::*;
 
     fn empty() -> Inventory {
-        Inventory {
-            slots: [None; SLOTS],
-            selected: 0,
-            cursor: None,
-        }
+        Inventory::default()
     }
 
     fn stack(block: Block, count: u16) -> Option<Stack> {
@@ -429,6 +564,38 @@ mod tests {
             .iter()
             .find(|recipe| recipe.output.block == block)
             .unwrap()
+    }
+
+    #[test]
+    fn craftable_finishes_preserve_stable_recipe_pins_through_reload() {
+        let mut inventory = empty();
+        for finish in [
+            Block::ReedMat,
+            Block::RiftPaver,
+            Block::ChalkMosaic,
+            Block::MarbledBrick,
+            Block::CopperFacet,
+        ] {
+            let recipe = recipe_for(finish);
+            for &(block, count) in recipe.inputs {
+                assert_eq!(inventory.insert(block, count), 0);
+            }
+            assert!(inventory.craft(recipe));
+            assert_eq!(inventory.owned(finish), recipe.output.count);
+            inventory.toggle_pin(recipe);
+        }
+        let data = serde_json::to_value(&inventory).unwrap();
+        let mut reopened: Inventory = serde_json::from_value(data.clone()).unwrap();
+        assert!(reopened.is_valid());
+        let mosaic = recipe_for(Block::ChalkMosaic);
+        assert!(reopened.pinned(mosaic));
+        reopened.toggle_pin(mosaic);
+        assert!(!reopened.pinned(mosaic));
+        let mut legacy = data;
+        legacy.as_object_mut().unwrap().remove("pinned_recipes");
+        let legacy: Inventory = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.is_valid());
+        assert!(!legacy.pinned(mosaic));
     }
 
     #[test]
@@ -499,7 +666,7 @@ mod tests {
         inventory.slots[2] = stack(Block::Stone, MAX_STACK - 1);
         inventory.slots[5] = stack(Block::Log, 5);
         let drag = [7, 2, 7, 1, 5, usize::MAX];
-        inventory.spread(&drag, SpreadMode::Evenly);
+        inventory.spread(drag, SpreadMode::Evenly);
         assert_eq!(inventory.slots[7], stack(Block::Stone, 4));
         assert_eq!(inventory.slots[2], stack(Block::Stone, MAX_STACK));
         assert_eq!(inventory.slots[1], stack(Block::Stone, 3));
@@ -507,7 +674,7 @@ mod tests {
         assert_eq!(inventory.cursor, None);
 
         inventory.cursor = stack(Block::Stone, 8);
-        inventory.spread(&drag, SpreadMode::OnePerPocket);
+        inventory.spread(drag, SpreadMode::OnePerPocket);
         assert_eq!(inventory.slots[7], stack(Block::Stone, 5));
         assert_eq!(inventory.slots[2], stack(Block::Stone, MAX_STACK));
         assert_eq!(inventory.slots[1], stack(Block::Stone, 4));
@@ -550,8 +717,57 @@ mod tests {
     }
 
     #[test]
+    fn batch_capacity_matches_atomic_spending_when_stacks_clear_at_different_sizes() {
+        let cases = [
+            Recipe {
+                id: "mixed",
+                name: "mixed",
+                inputs: &[(Block::Log, 3), (Block::Stone, 1)],
+                output: Stack {
+                    block: Block::Boards,
+                    count: 4,
+                },
+            },
+            Recipe {
+                id: "reuse",
+                name: "reuse",
+                inputs: &[(Block::Log, 1), (Block::Log, 1), (Block::Boards, 1)],
+                output: Stack {
+                    block: Block::Boards,
+                    count: 2,
+                },
+            },
+        ];
+        for pattern in 0..21 {
+            let mut inventory = empty();
+            for (index, pocket) in inventory.slots.iter_mut().enumerate() {
+                let count = (index as u16 * 21 + pattern * 11) % MAX_STACK + 1;
+                *pocket = match (index as u16 + pattern) % 8 {
+                    0..=2 => stack(Block::Log, count),
+                    3..=4 => stack(Block::Stone, count),
+                    5 if pattern % 3 == 0 => None,
+                    5..=6 => stack(Block::Boards, count),
+                    _ => stack(Block::Dirt, count),
+                };
+            }
+            for recipe in &cases {
+                let brute_force = (1..=MAX_INVENTORY_ITEMS / recipe.output.count)
+                    .rev()
+                    .find(|&count| inventory.crafted_slots(recipe, count).is_some());
+                assert_eq!(
+                    inventory.maximum_batches(recipe),
+                    brute_force,
+                    "pattern {pattern} {}",
+                    recipe.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn requested_crafting_is_atomic_and_repeated_inputs_share_supply() {
         let recipe = Recipe {
+            id: "test",
             name: "test",
             inputs: &[(Block::Stone, 1), (Block::Stone, 2)],
             output: Stack {

@@ -23,6 +23,15 @@ Living Terrain has a separate route and a clear-versus-weather benchmark. The ro
 
 The weather benchmark samples 120 clear and 120 weather frames per realm after each warm-up. It reports frame interval, fixed-step simulation, CPU draw submission, and weather intensity. Check that cave lighting stays continuous when a lamp is placed or removed across chunk boundaries. Test native controls separately from the replay.
 
+Field Kit records a starting-kit build, on-foot placement and collection, stock gestures, tool wear, kiln firing, and placement of five finish blocks. The route labels the demonstration restock and records every material addition and spend from that point onward. Reopen its checkpoints to verify inventory, tool rack, pins, and fixture state. Confirm native drags, double-clicks, number keys, and search with direct input as a separate check.
+
+```sh
+./target/release/brackenwake --capture-kit .review/field-kit --encoder ffmpeg
+./target/release/brackenwake --benchmark-kit .review/batch-times.csv
+```
+
+The batch benchmark interleaves 240 samples each for starter stock, a full pack with no output space, and mixed stock. It compares the bounded planner with the previous descending search and checks that both commit the same items. Its nanosecond timings cover the inventory operation. Use `--benchmark-route` for gameplay frame intervals.
+
 | Evidence | Reviewer checks |
 | --- | --- |
 | PNG and MP4 | Three visually distinct original realms, legible Field Kit, responsive harvesting and placement feedback, motion during travel, particles or ambient movement visible at normal speed. |
@@ -41,3 +50,4 @@ The reference is the stable desktop line, Java Edition 26.3. These official page
 - [Official Basalt Deltas visual reference](https://www.minecraft.net/en-us/article/around-block--basalt-deltas)
 - [Official End Highlands visual reference](https://www.minecraft.net/en-us/article/around-block--end-highlands)
 - [Official Dripstone Caves visual reference](https://www.minecraft.net/en-us/article/around-block--dripstone-caves)
+- [Official inventory and recipe book screenshots](https://www.minecraft.net/en-us/article/how-craft)

@@ -1,12 +1,16 @@
+mod trestle;
+
+pub use trestle::{TrestleAction, forge, tool_shape};
+
+use crate::stock_ui::{self, Action};
+
 use std::cell::{Cell, RefCell};
 
 use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::equipment::{Equipment, ToolKind};
-use crate::inventory::{
-    BELT, CraftAvailability, Inventory, RECIPES, Recipe, SLOTS, SpreadMode, Stack,
-};
+use crate::inventory::{BELT, CraftAvailability, Inventory, RECIPES, Recipe, SLOTS, Stack};
 use crate::world::{Block, Realm};
 
 const CYPRESS: Color = Color::new(0.054, 0.091, 0.079, 0.97);
@@ -496,8 +500,9 @@ const RECIPE_Y: f32 = 126.0;
 const RECIPE_W: f32 = 376.0;
 const RECIPE_STEP: f32 = 60.0;
 const VISIBLE_RECIPES: usize = 6;
-const RECIPE_SEARCH: Rect = Rect::new(694.0, 84.0, 128.0, 27.0);
-const CLEAR_SEARCH: Rect = Rect::new(799.0, 84.0, 23.0, 27.0);
+const PIN_FILTER: Rect = Rect::new(646.0, 84.0, 63.0, 27.0);
+const RECIPE_SEARCH: Rect = Rect::new(718.0, 84.0, 114.0, 27.0);
+const CLEAR_SEARCH: Rect = Rect::new(809.0, 84.0, 23.0, 27.0);
 
 struct RecipeSearch {
     query: String,
@@ -603,6 +608,24 @@ enum CraftNotice {
     Unavailable(CraftAvailability),
 }
 
+enum RecipeOffer {
+    Craft,
+    Batch(u16),
+    Unavailable(CraftAvailability),
+}
+
+impl RecipeOffer {
+    fn for_recipe(inventory: &Inventory, recipe: &Recipe, batch: bool) -> Self {
+        if batch && let Some(maximum) = inventory.maximum_batches(recipe) {
+            return Self::Batch(maximum * recipe.output.count);
+        }
+        match inventory.craft_availability(recipe) {
+            CraftAvailability::Ready => Self::Craft,
+            unavailable => Self::Unavailable(unavailable),
+        }
+    }
+}
+
 impl CraftNotice {
     fn message(self) -> String {
         match self {
@@ -613,67 +636,14 @@ impl CraftNotice {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PocketDrag {
-    button: MouseButton,
-    collect: bool,
-    pockets: [usize; SLOTS],
-    count: usize,
-}
-
-impl PocketDrag {
-    fn new(button: MouseButton, index: usize, collect: bool) -> Self {
-        let mut pockets = [0; SLOTS];
-        pockets[0] = index;
-        Self {
-            button,
-            collect,
-            pockets,
-            count: 1,
-        }
-    }
-
-    fn visits(&self) -> &[usize] {
-        &self.pockets[..self.count]
-    }
-
-    fn visit(&mut self, index: usize) {
-        if !self.visits().contains(&index) {
-            self.pockets[self.count] = index;
-            self.count += 1;
-        }
-    }
-
-    fn place(self, inventory: &mut Inventory, current: Option<usize>) {
-        let single = self.button == MouseButton::Right;
-        if self.count > 1 {
-            let mode = if single {
-                SpreadMode::OnePerPocket
-            } else {
-                SpreadMode::Evenly
-            };
-            inventory.spread(self.visits(), mode);
-        } else if current == Some(self.pockets[0]) {
-            if self.collect {
-                inventory.collect_held();
-            } else {
-                inventory.click(self.pockets[0], single);
-            }
-        }
-    }
-}
-
 thread_local! {
-    static POCKET_DRAG: Cell<Option<PocketDrag>> = const { Cell::new(None) };
-    static RECENT_PICKUP: Cell<Option<(usize, f64)>> = const { Cell::new(None) };
     static RECIPE_SCROLL: Cell<usize> = const { Cell::new(0) };
+    static PINNED_ONLY: Cell<bool> = const { Cell::new(false) };
     static SEARCH: RefCell<RecipeSearch> = const { RefCell::new(RecipeSearch { query: String::new(), active: false }) };
     static CRAFT_NOTICE: Cell<Option<(CraftNotice, f64)>> = const { Cell::new(None) };
 }
 
-pub fn reset_field_kit_pointer() {
-    POCKET_DRAG.set(None);
-    RECENT_PICKUP.set(None);
+pub fn blur_recipe_search() {
     SEARCH.with_borrow_mut(|search| search.active = false);
 }
 
@@ -681,25 +651,13 @@ pub fn recipe_search_active() -> bool {
     SEARCH.with_borrow(|search| search.active)
 }
 
-fn update_pocket_drag(inventory: &mut Inventory, hovered: Option<usize>) -> bool {
-    let Some(mut gesture) = POCKET_DRAG.get() else {
-        return false;
-    };
-    if is_mouse_button_released(gesture.button) {
-        if let Some(index) = hovered {
-            gesture.visit(index);
-        }
-        gesture.place(inventory, hovered);
-        POCKET_DRAG.set(None);
-    } else if is_mouse_button_down(gesture.button) {
-        if let Some(index) = hovered {
-            gesture.visit(index);
-            POCKET_DRAG.set(Some(gesture));
-        }
-    } else {
-        POCKET_DRAG.set(None);
-    }
-    true
+pub(crate) fn set_field_kit_review_view(pinned_only: bool) {
+    PINNED_ONLY.set(pinned_only);
+    RECIPE_SCROLL.set(0);
+    SEARCH.with_borrow_mut(|search| {
+        search.query.clear();
+        search.active = false;
+    });
 }
 
 fn slot_rect(index: usize) -> Rect {
@@ -719,6 +677,10 @@ fn recipe_rect(row: usize) -> Rect {
         RECIPE_W,
         55.0,
     )
+}
+
+fn pin_rect(row: Rect) -> Rect {
+    Rect::new(row.x + 242.0, row.y + 14.0, 29.0, 26.0)
 }
 
 fn scroll_button(down: bool) -> Rect {
@@ -744,15 +706,19 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         viewport.y / scale,
     );
     let left = is_mouse_button_pressed(MouseButton::Left);
-    let right = is_mouse_button_pressed(MouseButton::Right);
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
 
     let hovered_slot = (0..SLOTS).find(|&index| slot_rect(index).contains(pointer));
+    if left && PIN_FILTER.contains(pointer) {
+        PINNED_ONLY.set(!PINNED_ONLY.get());
+        RECIPE_SCROLL.set(0);
+    }
+    let pins_only = PINNED_ONLY.get();
     let matching: Vec<_> = SEARCH.with_borrow_mut(|search| {
         search.update(pointer, left);
         RECIPES
             .iter()
-            .filter(|recipe| search.matches(recipe))
+            .filter(|recipe| (!pins_only || inventory.pinned(recipe)) && search.matches(recipe))
             .collect()
     });
     let start_recipe = scroll_recipes(pointer, left, matching.len());
@@ -763,53 +729,42 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         .find(|(row, _)| recipe_rect(*row).contains(pointer));
 
     let mut feedback = None;
-    if !update_pocket_drag(inventory, hovered_slot) {
-        let recent = if left || right {
-            RECENT_PICKUP.take()
-        } else {
-            None
-        };
-        if let Some(index) = hovered_slot {
-            if let Some(belt_slot) = crate::pressed_belt_slot() {
-                inventory.swap_with_belt(index, belt_slot);
-                RECENT_PICKUP.set(None);
-            } else if (left || right) && shift {
-                inventory.quick_move(index);
-            } else if left || right {
-                let button = if left {
-                    MouseButton::Left
+    let hovered = hovered_slot.map(|index| (index, inventory.slots[index].is_some()));
+    let belt = if recipe_search_active() {
+        None
+    } else {
+        crate::pressed_belt_slot()
+    };
+    match stock_ui::action(hovered, inventory.cursor.is_some(), belt) {
+        Action::Click { pocket, split } => inventory.click(pocket, split),
+        Action::Transfer(pocket) => inventory.quick_move(pocket),
+        Action::Belt {
+            pocket: Some(pocket),
+            slot,
+        } => inventory.swap_with_belt(pocket, slot),
+        Action::Belt { pocket: None, slot } => inventory.selected = slot,
+        Action::Gather(_) => inventory.collect_held(),
+        Action::Spread(drag) => inventory.spread(drag.pockets(), drag.mode()),
+        Action::None if left => {
+            if let Some((row, recipe)) = hovered_recipe {
+                if pin_rect(recipe_rect(row)).contains(pointer) {
+                    inventory.toggle_pin(recipe);
                 } else {
-                    MouseButton::Right
-                };
-                let collect = left
-                    && recent
-                        .is_some_and(|(source, when)| source == index && get_time() - when <= 0.32);
-                if inventory.cursor.is_some() && is_mouse_button_down(button) {
-                    POCKET_DRAG.set(Some(PocketDrag::new(button, index, collect)));
-                } else if collect {
-                    inventory.collect_held();
-                } else {
-                    let pickup =
-                        left && inventory.cursor.is_none() && inventory.slots[index].is_some();
-                    inventory.click(index, button == MouseButton::Right);
-                    if pickup {
-                        RECENT_PICKUP.set(Some((index, get_time())));
-                    }
+                    let count = if shift {
+                        inventory.craft_maximum(recipe)
+                    } else {
+                        inventory.craft_quantity(recipe, 1)
+                    };
+                    let notice = count.map_or_else(
+                        || CraftNotice::Unavailable(inventory.craft_availability(recipe)),
+                        |count| CraftNotice::Made(recipe.output.block, count),
+                    );
+                    CRAFT_NOTICE.set(Some((notice, get_time() + 1.8)));
+                    feedback = Some(notice.message());
                 }
             }
-        } else if let Some((_, recipe)) = hovered_recipe.filter(|_| left) {
-            let count = if shift {
-                inventory.craft_maximum(recipe)
-            } else {
-                inventory.craft_quantity(recipe, 1)
-            };
-            let notice = count.map_or_else(
-                || CraftNotice::Unavailable(inventory.craft_availability(recipe)),
-                |count| CraftNotice::Made(recipe.output.block, count),
-            );
-            CRAFT_NOTICE.set(Some((notice, get_time() + 1.8)));
-            feedback = Some(notice.message());
         }
+        Action::Pending | Action::None => {}
     }
 
     draw_rectangle(
@@ -820,6 +775,22 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         Color::new(0.025, 0.050, 0.044, 0.70),
     );
     draw_kit_frame(c, inventory, matching.len());
+    c.rect(PIN_FILTER, if pins_only { SPRUCE } else { WELL });
+    c.outline(
+        PIN_FILTER,
+        if pins_only || PIN_FILTER.contains(pointer) {
+            TEAL
+        } else {
+            RULE
+        },
+    );
+    c.center(
+        "Pinned",
+        PIN_FILTER.center().x,
+        102.0,
+        14,
+        if pins_only { TEAL } else { MUTED },
+    );
     SEARCH.with_borrow(|search| search.draw(c));
     if let Some((notice, expires)) = CRAFT_NOTICE.get().filter(|&(_, end)| get_time() < end) {
         let alpha = ((expires - get_time()) * 4.0).clamp(0.0, 1.0) as f32;
@@ -835,7 +806,6 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             },
         );
     }
-    let gesture = POCKET_DRAG.get();
     for index in 0..SLOTS {
         draw_slot(
             c,
@@ -844,8 +814,7 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             inventory.slots[index],
             (index < BELT).then_some(index + 1),
             index == inventory.selected,
-            hovered_slot == Some(index)
-                || gesture.is_some_and(|drag| drag.visits().contains(&index)),
+            hovered_slot == Some(index) || stock_ui::visited(index),
         );
     }
     draw_kit_details(c, atlas, inventory, hovered_slot);
@@ -855,12 +824,18 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
             atlas,
             recipe_rect(row),
             recipe,
-            inventory.craft_availability(recipe),
+            RecipeOffer::for_recipe(inventory, recipe, shift),
+            inventory.pinned(recipe),
             hovered_recipe.is_some_and(|(active, _)| active == row),
         );
     }
     if shown.is_empty() {
-        c.center("No recipes match", 761.0, 213.0, 21, MUTED);
+        let empty = if pins_only && SEARCH.with_borrow(|search| search.query.trim().is_empty()) {
+            "No pinned recipes"
+        } else {
+            "No recipes match"
+        };
+        c.center(empty, 761.0, 213.0, 21, MUTED);
     }
     draw_scroll(c, pointer, start_recipe, matching.len());
 
@@ -881,8 +856,24 @@ pub fn field_kit(inventory: &mut Inventory, atlas: &Atlas) -> Option<String> {
         );
     } else if let Some(stack) = hovered_slot.and_then(|index| inventory.slots[index]) {
         draw_stack_tip(c, pointer, logical_screen, stack);
-    } else if let Some((_, recipe)) = hovered_recipe {
-        draw_recipe_tip(c, pointer, logical_screen, recipe, inventory);
+    } else if let Some((row, recipe)) = hovered_recipe {
+        if pin_rect(recipe_rect(row)).contains(pointer) {
+            let tip = pointer_card(c, pointer, logical_screen, 119.0, 34.0);
+            tip.plate(Rect::new(0.0, 0.0, 119.0, 34.0));
+            tip.text(
+                if inventory.pinned(recipe) {
+                    "Remove pin"
+                } else {
+                    "Pin recipe"
+                },
+                10.0,
+                22.0,
+                15,
+                AMBER,
+            );
+        } else {
+            draw_recipe_tip(c, pointer, logical_screen, recipe, inventory);
+        }
     }
     feedback
 }
@@ -912,7 +903,7 @@ fn draw_kit_frame(c: Canvas, inventory: &Inventory, recipe_count: usize) {
         14,
         MUTED,
     );
-    c.text("CRAFTING", RECIPE_X, 104.0, 18, AMBER);
+    c.text("RECIPES", RECIPE_X, 104.0, 18, AMBER);
     c.right("SHIFT+CLICK TO BATCH", 973.0, 104.0, 14, MUTED);
 
     c.rect(Rect::new(9.0, 495.0, 982.0, 44.0), WELL);
@@ -1029,10 +1020,11 @@ fn draw_recipe(
     atlas: &Atlas,
     bounds: Rect,
     recipe: &Recipe,
-    availability: CraftAvailability,
+    offer: RecipeOffer,
+    pinned: bool,
     hovered: bool,
 ) {
-    let ready = availability == CraftAvailability::Ready;
+    let ready = !matches!(offer, RecipeOffer::Unavailable(_));
     let row = c.sub(bounds.x, bounds.y);
     let rect = Rect::new(0.0, 0.0, bounds.w, bounds.h);
     row.rect(rect, if hovered { SPRUCE } else { WELL });
@@ -1043,7 +1035,7 @@ fn draw_recipe(
     );
     row.icon(atlas, recipe.output.block, 27.0, 27.0, 33.0);
     row.line(49.0, 10.0, 49.0, 45.0, RULE);
-    row.fit(recipe.name, 60.0, 22.0, 19, 222.0, PARCHMENT);
+    row.fit(recipe.name, 60.0, 22.0, 19, 173.0, PARCHMENT);
     let output_count = format!("x{}", recipe.output.count);
     row.right(&output_count, 43.0, 47.0, 11, MUTED);
     for (i, &(block, count)) in recipe.inputs.iter().take(5).enumerate() {
@@ -1051,16 +1043,27 @@ fn draw_recipe(
         row.icon(atlas, block, x, 39.0, 16.0);
         row.text(&count.to_string(), x + 11.0, 44.0, 12, MUTED);
     }
-    let action = match availability {
-        CraftAvailability::Ready => "CRAFT",
-        CraftAvailability::MissingMaterials => "Need items",
-        CraftAvailability::NoRoom => "No room",
+    let action = match offer {
+        RecipeOffer::Craft => std::borrow::Cow::Borrowed("CRAFT"),
+        RecipeOffer::Batch(quantity) => format!("Batch x{quantity}").into(),
+        RecipeOffer::Unavailable(CraftAvailability::NoRoom) => "No room".into(),
+        RecipeOffer::Unavailable(_) => "Need items".into(),
     };
+    let pin = pin_rect(Rect::new(0.0, 0.0, bounds.w, bounds.h));
+    row.rect(pin, WELL);
+    row.outline(pin, if pinned { AMBER } else { RULE });
+    row.center(
+        if pinned { "*" } else { "Pin" },
+        pin.center().x,
+        32.0,
+        14,
+        if pinned { AMBER } else { MUTED },
+    );
     let button = Rect::new(bounds.w - 97.0, 14.0, 86.0, 26.0);
     row.rect(button, if ready { SPRUCE } else { CYPRESS });
     row.outline(button, if ready { TEAL } else { RULE });
     row.center(
-        action,
+        &action,
         button.x + button.w * 0.5,
         32.0,
         14,
@@ -1171,138 +1174,4 @@ fn draw_recipe_tip(
             if owned < count { AMBER } else { TEAL },
         );
     }
-}
-
-pub fn forge(equipment: &Equipment, inventory: &Inventory, atlas: &Atlas) -> Option<ToolKind> {
-    prepare_text();
-    let viewport = vec2(screen_width(), screen_height());
-    let extent = vec2(716.0, 358.0);
-    let scale = ((viewport.x - 26.0) / extent.x)
-        .min((viewport.y - 26.0) / extent.y)
-        .clamp(0.05, 1.0);
-    let c = Canvas {
-        origin: (viewport - extent * scale) * 0.5,
-        scale,
-    };
-    draw_rectangle(0.0, 0.0, viewport.x, viewport.y, color_u8!(4, 12, 9, 183));
-    c.plate(Rect::new(0.0, 0.0, extent.x, extent.y));
-    c.text("Outpost Trestle", 23.0, 47.0, 29, PARCHMENT);
-    shortcut(c, 575.0, 24.0, "T / E", "Close");
-    c.line(20.0, 66.0, 696.0, 66.0, RULE);
-
-    let (active, has_tool) = equipment.installed().map_or_else(
-        || ("Tool belt is empty".to_owned(), false),
-        |(kind, life)| {
-            (
-                format!("{}  /  {} of {} uses", kind.name(), life, kind.maximum()),
-                true,
-            )
-        },
-    );
-    c.text(&active, 23.0, 92.0, 17, MUTED);
-    let mouse = (Vec2::from(mouse_position()) - c.origin) / c.scale;
-    let mut choice = None;
-    for (i, kind) in ToolKind::ALL.into_iter().enumerate() {
-        let x = 22.0 + i as f32 * 343.0;
-        let section = c.sub(x, 109.0);
-        let installed = equipment
-            .installed()
-            .is_some_and(|(active, _)| active == kind);
-        let can_build =
-            equipment.installed() != Some((kind, kind.maximum())) && inventory.can_pay(kind.cost());
-        section.rect(Rect::new(0.0, 0.0, 329.0, 203.0), SPRUCE);
-        section.outline(
-            Rect::new(0.0, 0.0, 329.0, 203.0),
-            if installed { TEAL } else { BRASS },
-        );
-        section.rect(Rect::new(13.0, 13.0, 66.0, 66.0), WELL);
-        tool_shape(kind, section.point(46.0, 47.0), 64.0 * c.scale, 0.0);
-        section.text(kind.name(), 92.0, 36.0, 21, PARCHMENT);
-        section.text(
-            match kind {
-                ToolKind::FieldAdze => "Timber and brush",
-                ToolKind::RiftPick => "Stone and crystal",
-            },
-            93.0,
-            60.0,
-            15,
-            TEAL,
-        );
-        section.line(13.0, 89.0, 316.0, 89.0, RULE);
-        for (index, &(block, count)) in kind.cost().iter().enumerate() {
-            let item_x = 28.0 + index as f32 * 100.0;
-            section.icon(atlas, block, item_x, 117.0, 24.0);
-            section.text(
-                &format!("{count} {}", block.name()),
-                item_x + 16.0,
-                122.0,
-                14,
-                MUTED,
-            );
-        }
-        let button = Rect::new(13.0, 153.0, 303.0, 34.0);
-        let over = button.contains(mouse - vec2(x, 109.0));
-        let button_ink = if can_build { TEAL } else { MUTED };
-        section.rect(button, if over && can_build { EQUIPPED } else { WELL });
-        section.outline(button, if can_build { TEAL } else { RULE });
-        let caption = if can_build {
-            if installed {
-                "Refit tool"
-            } else if has_tool {
-                "Replace installed tool"
-            } else {
-                "Fit tool"
-            }
-        } else if equipment.installed() == Some((kind, kind.maximum())) {
-            "Fitted at full condition"
-        } else {
-            "Materials needed"
-        };
-        section.center(caption, 164.5, 176.0, 16, button_ink);
-        if can_build && over && is_mouse_button_pressed(MouseButton::Left) {
-            choice = Some(kind);
-        }
-    }
-    shortcut(
-        c,
-        23.0,
-        324.0,
-        "Q",
-        "Stow or draw the fitted tool while exploring",
-    );
-    choice
-}
-
-pub fn tool_shape(kind: ToolKind, center: Vec2, size: f32, radians: f32) {
-    let pose = Mat2::from_angle(radians);
-    let p = |x, y| center + pose * vec2(x, y) * size;
-    let oak = color_u8!(172, 111, 63, 255);
-    let grip = color_u8!(77, 67, 45, 255);
-    let silver = color_u8!(139, 165, 165, 255);
-    let dark = color_u8!(44, 64, 71, 255);
-    let binding = color_u8!(224, 172, 97, 255);
-    let a = p(-0.2, 0.35);
-    let b = p(0.07, -0.22);
-    draw_line(a.x, a.y, b.x, b.y, size * 0.10, oak);
-    let g = p(-0.11, 0.16);
-    draw_line(a.x, a.y, g.x, g.y, size * 0.10, grip);
-    draw_line(g.x, g.y, a.x, a.y, size * 0.035, binding);
-    let steel = |a: (f32, f32), b: (f32, f32), d: (f32, f32), ink| {
-        draw_triangle(p(a.0, a.1), p(b.0, b.1), p(d.0, d.1), ink)
-    };
-    match kind {
-        ToolKind::FieldAdze => {
-            steel((-0.15, -0.25), (0.25, -0.31), (0.34, -0.14), silver);
-            steel((-0.15, -0.25), (0.34, -0.14), (0.11, -0.09), dark);
-            steel((0.07, -0.16), (0.34, -0.14), (0.31, -0.084), silver);
-        }
-        ToolKind::RiftPick => {
-            steel((-0.36, -0.015), (-0.09, -0.28), (0.14, -0.29), silver);
-            steel((-0.36, -0.015), (0.14, -0.29), (0.095, -0.14), dark);
-            steel((0.06, -0.24), (0.25, -0.23), (0.37, 0.04), silver);
-            steel((0.06, -0.24), (0.37, 0.04), (0.23, -0.075), dark);
-        }
-    }
-    let h = p(0.02, -0.13);
-    draw_circle(h.x, h.y, size * 0.028, binding);
 }

@@ -27,6 +27,12 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: xvfb-run -a ./target/release/brackenwake --capture-terrain "$RUNNER_TEMP/living-terrain-smoke"
+      - name: Run the Linux Field Kit replay
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        timeout-minutes: 8
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a ./target/release/brackenwake --capture-kit "$RUNNER_TEMP/field-kit-smoke"
       - name: Upload the checked Linux executable
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4

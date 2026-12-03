@@ -1,20 +1,31 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::world::{Block, Pos};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ToolKind {
     FieldAdze,
     RiftPick,
+    SiltSpade,
+    KilnChisel,
 }
 
 impl ToolKind {
-    pub const ALL: [Self; 2] = [Self::FieldAdze, Self::RiftPick];
+    pub const ALL: [Self; 4] = [
+        Self::FieldAdze,
+        Self::RiftPick,
+        Self::SiltSpade,
+        Self::KilnChisel,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::FieldAdze => "Field Adze",
             Self::RiftPick => "Rift Pick",
+            Self::SiltSpade => "Silt Spade",
+            Self::KilnChisel => "Kiln Chisel",
         }
     }
 
@@ -22,6 +33,8 @@ impl ToolKind {
         match self {
             Self::FieldAdze => &[(Block::Boards, 2), (Block::Stone, 3)],
             Self::RiftPick => &[(Block::Boards, 2), (Block::Basalt, 3), (Block::Ember, 1)],
+            Self::SiltSpade => &[(Block::Boards, 2), (Block::Slate, 2)],
+            Self::KilnChisel => &[(Block::Boards, 1), (Block::Basalt, 2), (Block::Brick, 2)],
         }
     }
 
@@ -29,6 +42,26 @@ impl ToolKind {
         match self {
             Self::FieldAdze => 48,
             Self::RiftPick => 80,
+            Self::SiltSpade => 56,
+            Self::KilnChisel => 64,
+        }
+    }
+
+    fn collection_multiplier(self, block: Block) -> Option<f32> {
+        use Block::*;
+
+        match (self, block) {
+            (Self::FieldAdze, Leaves | Bloom | Grass | Log | Boards | ReedMat) => Some(0.45),
+            // Brick retains its original pick speed and wear alongside the chisel.
+            (
+                Self::RiftPick,
+                Chalk | Brick | Slate | Stone | Ember | Basalt | Crystal | RiftPaver | CopperFacet,
+            ) => Some(0.40),
+            (Self::SiltSpade, Dirt | Sand | Clay) => Some(0.38),
+            (Self::KilnChisel, Brick | Glaze | CinderBrick | MarbledBrick | ChalkMosaic) => {
+                Some(0.30)
+            }
+            _ => None,
         }
     }
 }
@@ -37,6 +70,8 @@ impl ToolKind {
 pub struct Equipment {
     installed: Option<(ToolKind, u16)>,
     bare_hands: bool,
+    #[serde(default)]
+    rack: BTreeMap<ToolKind, u16>,
 }
 
 impl Equipment {
@@ -48,8 +83,35 @@ impl Equipment {
         self.installed
     }
 
+    /// Remaining uses for a tool on the belt or in the rack.
+    pub fn durability(&self, kind: ToolKind) -> Option<u16> {
+        self.installed
+            .filter(|&(installed, _)| installed == kind)
+            .map(|(_, life)| life)
+            .or_else(|| self.rack.get(&kind).copied())
+    }
+
+    /// Fit a new tool at full durability after the caller pays for fitting.
     pub fn equip(&mut self, kind: ToolKind) {
-        self.installed = Some((kind, kind.maximum()));
+        self.install(kind, kind.maximum());
+    }
+
+    /// Put an owned tool in hand with its current durability.
+    pub fn select(&mut self, kind: ToolKind) -> bool {
+        let Some(life) = self.durability(kind) else {
+            return false;
+        };
+        self.install(kind, life);
+        true
+    }
+
+    fn install(&mut self, kind: ToolKind, life: u16) {
+        self.rack.remove(&kind);
+        if let Some((previous, life)) = self.installed.replace((kind, life))
+            && previous != kind
+        {
+            self.rack.insert(previous, life);
+        }
         self.bare_hands = false;
     }
 
@@ -61,52 +123,52 @@ impl Equipment {
 
     /// Validate equipment loaded from a save.
     pub fn valid(&self) -> bool {
-        match self.installed {
-            Some((kind, remaining)) => (1..=kind.maximum()).contains(&remaining),
+        let belt_is_valid = match self.installed {
+            Some((kind, life)) => {
+                (1..=kind.maximum()).contains(&life) && !self.rack.contains_key(&kind)
+            }
             None => !self.bare_hands,
-        }
+        };
+        belt_is_valid
+            && self
+                .rack
+                .iter()
+                .all(|(kind, &life)| (1..=kind.maximum()).contains(&life))
     }
 
     /// Charge one use after a successful collection and report a tool that broke.
     pub fn spend_use(&mut self, block: Block) -> Option<ToolKind> {
         let (kind, remaining) = self.equipped()?;
-        if Some(kind) != collection_profile(block).1 {
-            return None;
-        }
-
+        kind.collection_multiplier(block)?;
         let remaining = remaining.checked_sub(1)?;
         self.installed = (remaining > 0).then_some((kind, remaining));
         (remaining == 0).then_some(kind)
     }
 
     pub fn seconds_to_collect(&self, block: Block) -> f32 {
-        let (seconds, preferred) = collection_profile(block);
-        match self.equipped().map(|(kind, _)| kind) {
-            Some(ToolKind::FieldAdze) if preferred == Some(ToolKind::FieldAdze) => seconds * 0.45,
-            Some(ToolKind::RiftPick) if preferred == Some(ToolKind::RiftPick) => seconds * 0.40,
-            _ => seconds,
-        }
+        let multiplier = self
+            .equipped()
+            .and_then(|(kind, _)| kind.collection_multiplier(block))
+            .unwrap_or(1.0);
+        hand_collection_seconds(block) * multiplier
     }
 }
 
-/// Base hand time and the tool that can speed up collection. The caller checks
-/// whether the target can be collected.
-fn collection_profile(block: Block) -> (f32, Option<ToolKind>) {
-    use ToolKind::{FieldAdze, RiftPick};
-
+/// The caller checks whether the target can be collected.
+fn hand_collection_seconds(block: Block) -> f32 {
     match block {
-        Block::Leaves | Block::Bloom => (0.20, Some(FieldAdze)),
-        Block::Grass => (0.25, Some(FieldAdze)),
-        Block::Log | Block::Boards => (0.30, Some(FieldAdze)),
-        Block::Dirt | Block::Sand => (0.25, None),
-        Block::Clay => (0.36, None),
-        Block::Chalk | Block::Brick | Block::Slate => (0.75, Some(RiftPick)),
-        Block::Stone => (0.90, Some(RiftPick)),
-        Block::Ember => (1.20, Some(RiftPick)),
-        Block::Basalt => (1.40, Some(RiftPick)),
-        Block::Crystal => (1.60, Some(RiftPick)),
-        Block::Gate => (0.90, None),
-        _ => (0.45, None),
+        Block::Leaves | Block::Bloom => 0.20,
+        Block::Grass | Block::Dirt | Block::Sand => 0.25,
+        Block::Log | Block::Boards | Block::ReedMat => 0.30,
+        Block::Clay => 0.36,
+        Block::Chalk | Block::Brick | Block::Slate | Block::ChalkMosaic | Block::MarbledBrick => {
+            0.75
+        }
+        Block::Stone | Block::Gate | Block::CopperFacet => 0.90,
+        Block::Ember => 1.20,
+        Block::Basalt | Block::RiftPaver => 1.40,
+        Block::Crystal => 1.60,
+        _ => 0.45,
     }
 }
 
@@ -199,6 +261,8 @@ mod tests {
         for (kind, matching, mismatched) in [
             (ToolKind::FieldAdze, Block::Log, Block::Basalt),
             (ToolKind::RiftPick, Block::Basalt, Block::Log),
+            (ToolKind::SiltSpade, Block::Clay, Block::Brick),
+            (ToolKind::KilnChisel, Block::CinderBrick, Block::Clay),
         ] {
             let hand_time = equipment.seconds_to_collect(matching);
             let mismatched_time = equipment.seconds_to_collect(mismatched);
@@ -227,6 +291,155 @@ mod tests {
     }
 
     #[test]
+    fn specializations_preserve_legacy_rates_and_accelerate_their_own_materials() {
+        use Block::*;
+        use ToolKind::*;
+
+        let cases: [(ToolKind, f32, &[Block]); 4] = [
+            (
+                FieldAdze,
+                0.45,
+                &[Leaves, Bloom, Grass, Log, Boards, ReedMat],
+            ),
+            (
+                RiftPick,
+                0.40,
+                &[
+                    Chalk,
+                    Brick,
+                    Slate,
+                    Stone,
+                    Ember,
+                    Basalt,
+                    Crystal,
+                    RiftPaver,
+                    CopperFacet,
+                ],
+            ),
+            (SiltSpade, 0.38, &[Dirt, Sand, Clay]),
+            (
+                KilnChisel,
+                0.30,
+                &[Brick, Glaze, CinderBrick, MarbledBrick, ChalkMosaic],
+            ),
+        ];
+        let hands = Equipment::default();
+        let mut equipment = Equipment::default();
+        for (kind, multiplier, materials) in cases {
+            equipment.equip(kind);
+            for block in Block::ALL {
+                let speed = hands.seconds_to_collect(block);
+                let before = equipment.durability(kind).unwrap();
+                let (expected, wear) = if materials.contains(&block) {
+                    (speed * multiplier, 1)
+                } else {
+                    (speed, 0)
+                };
+                assert_eq!(
+                    equipment.seconds_to_collect(block),
+                    expected,
+                    "{kind:?} on {block:?}"
+                );
+                assert_eq!(equipment.spend_use(block), None);
+                assert_eq!(equipment.durability(kind), Some(before - wear));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_equipment_json_loads_with_an_empty_rack_and_unchanged_tags() {
+        use ToolKind::*;
+
+        for (kind, tag) in [(FieldAdze, "FieldAdze"), (RiftPick, "RiftPick")] {
+            let old = format!(r#"{{"installed":["{tag}",19],"bare_hands":true}}"#);
+            let mut equipment: Equipment = serde_json::from_str(&old).unwrap();
+            assert!(equipment.valid());
+            assert!(equipment.rack.is_empty());
+            assert_eq!(equipment.equipped(), None);
+            assert_eq!(equipment.durability(kind), Some(19));
+            assert!(equipment.select(kind));
+            assert_eq!(equipment.equipped(), Some((kind, 19)));
+            assert_eq!(
+                serde_json::to_value(&equipment).unwrap()["installed"][0],
+                tag
+            );
+        }
+
+        let empty: Equipment =
+            serde_json::from_str(r#"{"installed":null,"bare_hands":false}"#).unwrap();
+        assert!(empty.valid());
+        assert!(
+            ToolKind::ALL
+                .into_iter()
+                .all(|kind| empty.durability(kind).is_none())
+        );
+    }
+
+    #[test]
+    fn rack_round_trips_worn_and_full_tools_and_refit_updates_only_its_tool() {
+        use ToolKind::*;
+
+        let mut equipment = Equipment::default();
+        equipment.equip(FieldAdze);
+        equipment.spend_use(Block::Log);
+        equipment.equip(RiftPick);
+        equipment.equip(SiltSpade);
+        equipment.spend_use(Block::Dirt);
+        equipment.toggle();
+        assert!(!equipment.select(KilnChisel));
+        assert_eq!(equipment.equipped(), None);
+
+        let save = serde_json::to_string(&equipment).unwrap();
+        let mut restored: Equipment = serde_json::from_str(&save).unwrap();
+        assert!(restored.valid());
+        assert_eq!(restored.installed(), Some((SiltSpade, 55)));
+        assert_eq!(restored.equipped(), None);
+        assert_eq!(restored.durability(FieldAdze), Some(47));
+        assert_eq!(restored.durability(RiftPick), Some(80));
+
+        assert!(restored.select(RiftPick));
+        assert_eq!(restored.equipped(), Some((RiftPick, 80)));
+        assert!(restored.select(FieldAdze));
+        assert_eq!(restored.equipped(), Some((FieldAdze, 47)));
+        assert!(restored.select(SiltSpade));
+        assert_eq!(restored.equipped(), Some((SiltSpade, 55)));
+        restored.equip(FieldAdze);
+        assert_eq!(restored.equipped(), Some((FieldAdze, 48)));
+        assert!(restored.select(SiltSpade));
+        assert_eq!(restored.equipped(), Some((SiltSpade, 55)));
+        assert!(restored.select(FieldAdze));
+        assert_eq!(restored.equipped(), Some((FieldAdze, 48)));
+        assert!(restored.valid());
+    }
+
+    #[test]
+    fn broken_tool_leaves_rack_intact_and_cannot_be_drawn() {
+        let mut equipment = Equipment::default();
+        equipment.equip(ToolKind::KilnChisel);
+        equipment.install(ToolKind::SiltSpade, 1);
+        assert_eq!(equipment.spend_use(Block::Sand), Some(ToolKind::SiltSpade));
+        assert!(!equipment.select(ToolKind::SiltSpade));
+        assert_eq!(equipment.installed(), None);
+        assert_eq!(equipment.durability(ToolKind::KilnChisel), Some(64));
+        assert!(equipment.valid());
+        assert!(equipment.select(ToolKind::KilnChisel));
+        assert_eq!(equipment.equipped(), Some((ToolKind::KilnChisel, 64)));
+    }
+
+    #[test]
+    fn validation_rejects_bad_rack_durability_and_a_duplicate_belt_tool() {
+        let mut equipment = Equipment::default();
+        equipment.equip(ToolKind::FieldAdze);
+        for invalid in [0, ToolKind::KilnChisel.maximum() + 1] {
+            equipment.rack.insert(ToolKind::KilnChisel, invalid);
+            assert!(!equipment.valid());
+        }
+        equipment.rack.clear();
+        equipment.rack.insert(ToolKind::FieldAdze, 1);
+        assert!(!equipment.valid());
+    }
+
+    #[test]
     fn save_round_trip_preserves_stowed_tool_and_validation_rejects_bad_durability() {
         let mut equipment = Equipment::default();
         equipment.equip(ToolKind::RiftPick);
@@ -239,11 +452,12 @@ mod tests {
         assert_eq!(restored.equipped(), None);
 
         for kind in ToolKind::ALL {
-            restored.equip(kind);
-            assert!(restored.valid());
+            let mut probe = restored.clone();
+            probe.equip(kind);
+            assert!(probe.valid());
             for invalid in [0, kind.maximum() + 1] {
-                restored.installed = Some((kind, invalid));
-                assert!(!restored.valid());
+                probe.installed = Some((kind, invalid));
+                assert!(!probe.valid());
             }
         }
         restored.installed = None;

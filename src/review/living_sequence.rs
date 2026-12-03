@@ -15,7 +15,7 @@ use crate::session::Expedition;
 use crate::world::{self, Block, Pos, Realm};
 use crate::{Live, SIM_HZ, SIM_STEP};
 
-use super::{Encoder, FPS, Result, aim, log};
+use super::{Encoder, FPS, Result, aim, log, view_turn};
 
 fn storm_peak(realm: Realm, seed: u64) -> Result<u64> {
     let peak = (90..1_350)
@@ -508,6 +508,7 @@ async fn walk_cave(
     for _ in 0..8 {
         film.frame(live, atlas, Movement::default(), None).await?;
     }
+    let previous = vec2(live.game.player.yaw, live.game.player.pitch);
     live.game.player.yaw = chamber_view(live);
     let preferred_distance = if realm == Realm::Cinderdeep {
         2.75
@@ -524,6 +525,11 @@ async fn walk_cave(
         } else {
             0.0
         };
+    for angle in view_turn(previous, vec2(photo_yaw, -0.20)) {
+        live.game.player.yaw = angle.x;
+        live.game.player.pitch = angle.y;
+        film.frame(live, atlas, Movement::default(), None).await?;
+    }
     live.game.player.yaw = photo_yaw;
     live.game.player.pitch = -0.20;
     for frame in 0..28 {

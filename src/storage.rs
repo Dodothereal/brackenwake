@@ -1,4 +1,7 @@
-use crate::inventory::{Inventory, Stack, click_stack, move_stack, valid_stack};
+use crate::inventory::{
+    BELT, Inventory, SLOTS, SpreadMode, Stack, click_stack, gather_stack, move_stack, spread_stack,
+    valid_stack,
+};
 use serde::{Deserialize, Serialize};
 
 pub const CACHE_SLOTS: usize = 16;
@@ -34,20 +37,51 @@ impl Cache {
             move_stack(source, &mut self.slots);
         }
     }
+
+    pub fn spread(
+        &mut self,
+        kit: &mut Inventory,
+        visited: impl IntoIterator<Item = usize>,
+        mode: SpreadMode,
+    ) {
+        let mut pockets = [None; SLOTS + CACHE_SLOTS];
+        pockets[..SLOTS].copy_from_slice(&kit.slots);
+        pockets[SLOTS..].copy_from_slice(&self.slots);
+        spread_stack(&mut pockets, &mut kit.cursor, visited, mode);
+        kit.slots.copy_from_slice(&pockets[..SLOTS]);
+        self.slots.copy_from_slice(&pockets[SLOTS..]);
+    }
+
+    pub fn collect_held(&mut self, kit: &mut Inventory, from_cache: bool) {
+        let kit_slots = &mut kit.slots[..];
+        let cache_slots = &mut self.slots[..];
+        let sections = if from_cache {
+            [cache_slots, kit_slots]
+        } else {
+            [kit_slots, cache_slots]
+        };
+        for slots in sections {
+            gather_stack(&mut kit.cursor, slots);
+        }
+    }
+
+    pub fn swap_with_belt(&mut self, kit: &mut Inventory, pocket: usize, slot: usize) {
+        if let (Some(cache), Some(belt)) =
+            (self.slots.get_mut(pocket), kit.slots[..BELT].get_mut(slot))
+        {
+            std::mem::swap(cache, belt);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{inventory::SLOTS, world::Block};
+    use crate::world::Block;
     use std::collections::HashMap;
 
     fn empty_kit() -> Inventory {
-        Inventory {
-            slots: [None; SLOTS],
-            selected: 0,
-            cursor: None,
-        }
+        Inventory::default()
     }
 
     fn stack(block: Block, count: u16) -> Option<Stack> {
@@ -66,6 +100,36 @@ mod tests {
             *totals.entry(stack.block).or_default() += u32::from(stack.count);
         }
         totals
+    }
+
+    #[test]
+    fn cross_panel_actions_conserve_material_with_full_and_incompatible_pockets() {
+        let mut cache = Cache::default();
+        let mut kit = empty_kit();
+        kit.cursor = stack(Block::Boards, 12);
+        kit.slots[2] = stack(Block::Slate, 18);
+        cache.slots[0] = stack(Block::Boards, 63);
+        cache.slots[1] = stack(Block::Boards, 64);
+        let before = totals(&cache, &kit);
+        cache.spread(
+            &mut kit,
+            [SLOTS, 8, 2, SLOTS + 1, SLOTS + 2, 8, 999],
+            SpreadMode::Evenly,
+        );
+        assert_eq!(kit.slots[8], stack(Block::Boards, 6));
+        assert_eq!(cache.slots[0], stack(Block::Boards, 64));
+        assert_eq!(cache.slots[2], stack(Block::Boards, 5));
+        assert_eq!(kit.cursor, None);
+
+        cache.click(&mut kit, 2, false);
+        cache.collect_held(&mut kit, true);
+        assert_eq!(kit.cursor, stack(Block::Boards, 64));
+        assert_eq!(cache.slots[0], stack(Block::Boards, 5));
+        assert_eq!(kit.slots[8], stack(Block::Boards, 6));
+        cache.swap_with_belt(&mut kit, 0, 2);
+        assert_eq!(cache.slots[0], stack(Block::Slate, 18));
+        assert_eq!(kit.slots[2], stack(Block::Boards, 5));
+        assert_eq!(totals(&cache, &kit), before);
     }
 
     #[test]
@@ -129,11 +193,9 @@ mod tests {
         let mut cache = Cache {
             slots: [stack(Block::Dirt, 64); CACHE_SLOTS],
         };
-        let mut kit = Inventory {
-            slots: [stack(Block::Dirt, 64); SLOTS],
-            cursor: stack(Block::Stone, 3),
-            ..empty_kit()
-        };
+        let mut kit = empty_kit();
+        kit.slots.fill(stack(Block::Dirt, 64));
+        kit.cursor = stack(Block::Stone, 3);
         let cache_slot = CACHE_SLOTS - 1;
         let kit_slot = SLOTS - 1;
         cache.slots[cache_slot] = stack(Block::Stone, 62);

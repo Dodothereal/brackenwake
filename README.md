@@ -32,13 +32,15 @@ cargo run --release --locked -- --seed 67309 --save saves/river-study.json
 | Escape | Close Field Kit or release pointer |
 | Ctrl/Cmd-S, F2, F3 | Save, take a screenshot, toggle performance metrics |
 
-In Field Kit, press **/** to find recipes by name, result, or ingredient. Shift-click a recipe to craft the largest batch that fits. Left-drag a held stack across pockets to spread it evenly, or right-drag to put one in each. Double-click a stack to gather matching blocks into your hand. Hover a pocket and press 1–8 to swap it with a belt pocket.
+In Field Kit, press **/** to find recipes by name, result, or ingredient. Pin recipes to keep them in the **Pinned** view across saves. Hold Shift to see the largest batch that fits, then click to make it. Left-drag a held stack across pockets to spread it evenly, or right-drag to put one in each. Double-click a stack to gather matching blocks into your hand. Hover a pocket and press 1–8 to swap it with a belt pocket. These stock controls also work across cache and Workshop panels. Kiln output pockets allow withdrawals, and runway filters still apply.
 
 Collect a **log** in the Lowlands. In **Field Kit**, make a Waypost from the log, four boards, and two stones. Equip the Waypost and place it with right click. Aim at it and press **R**. Each arrival has a reciprocal marker near spawn. Your kit, condition, and terrain edits persist. The game saves periodically, on request, and when its window is closed.
 
 In Fieldlife, deep water drains breath, long falls and ember seams can hurt, and resting under a dry roof restores condition. Survey flight helps you inspect difficult sites. Camp Wayposts are permanent landmarks.
 
 In Outpost, build a **Supply Cache** to store materials and an **Outpost Trestle** to fit durable field tools. Aim at either fixture and press **T**. The Field Adze speeds up timber and brush. The Rift Pick excels at hard stone and crystal.
+
+Field Kit adds the **Silt Spade** for soil, sand, and clay and the **Kiln Chisel** for fired masonry. At a trestle, use **1–4** to fit a tool or draw one you own. Switching keeps each tool's wear. Press **Shift+1–4** to refit a worn tool at the listed material cost. Build with Reed Mats, Rift Pavers, Chalk Mosaics, Marbled Bricks, and Copper Facets by combining materials from the realms and kiln products.
 
 In Workshop, a **Copper Runway** pulls one item per pulse from a cache behind it. Runways take machine deliveries from either side or the rear and send them out the front. Aim at a runway and press **T** to set its heading or restrict incoming cargo to a block from your belt or held stack.
 

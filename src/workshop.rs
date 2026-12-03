@@ -1,4 +1,7 @@
-use crate::inventory::{Inventory, Stack, click_stack, insert_into, move_stack, valid_stack};
+use crate::inventory::{
+    BELT, Inventory, SLOTS, SpreadMode, Stack, click_stack, gather_stack, insert_into, move_stack,
+    spread_stack, valid_stack,
+};
 use crate::storage::Cache;
 use crate::world::{Block, Pos, Realm};
 use serde::{Deserialize, Serialize};
@@ -67,6 +70,18 @@ pub enum Slot {
     Feed,
     Fuel,
     Output,
+}
+
+impl Slot {
+    const ALL: [Self; 3] = [Self::Feed, Self::Fuel, Self::Output];
+
+    pub fn pocket(self) -> usize {
+        SLOTS + self as usize
+    }
+
+    pub fn from_pocket(pocket: usize) -> Option<Self> {
+        Self::ALL.get(pocket.checked_sub(SLOTS)?).copied()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +250,62 @@ impl Machine {
     pub fn take_to_kit(&mut self, slot: Slot, kit: &mut Inventory) {
         let input = self.feed.map(|stack| stack.block);
         move_stack(self.slot_mut(slot), &mut kit.slots);
+        self.reset_if_feed_changed(input);
+    }
+
+    pub fn spread(
+        &mut self,
+        kit: &mut Inventory,
+        visited: impl IntoIterator<Item = usize>,
+        mode: SpreadMode,
+    ) {
+        let Some(held) = kit.cursor else { return };
+        let mut pockets = [None; SLOTS + Slot::ALL.len()];
+        pockets[..SLOTS].copy_from_slice(&kit.slots);
+        pockets[SLOTS..].copy_from_slice(&Slot::ALL.map(|slot| self.stack(slot)));
+        let targets = visited.into_iter().filter(|&pocket| {
+            pocket < SLOTS
+                || Slot::from_pocket(pocket).is_some_and(|slot| self.accepts(slot, held.block))
+        });
+        spread_stack(&mut pockets, &mut kit.cursor, targets, mode);
+        kit.slots.copy_from_slice(&pockets[..SLOTS]);
+        self.store_pockets(&pockets[SLOTS..]);
+    }
+
+    pub fn collect_held(&mut self, kit: &mut Inventory, from_machine: bool) {
+        let mut contents = Slot::ALL.map(|slot| self.stack(slot));
+        let sections = if from_machine {
+            [&mut contents[..], &mut kit.slots[..]]
+        } else {
+            [&mut kit.slots[..], &mut contents[..]]
+        };
+        for slots in sections {
+            gather_stack(&mut kit.cursor, slots);
+        }
+        self.store_pockets(&contents);
+    }
+
+    /// Withdraw into an empty belt slot or exchange only if the input accepts its replacement.
+    pub fn swap_with_belt(&mut self, kit: &mut Inventory, slot: Slot, belt: usize) -> bool {
+        let Some(source) = kit.slots[..BELT].get_mut(belt) else {
+            return false;
+        };
+        if (self.kind == MachineKind::Runway && slot != Slot::Output)
+            || source.is_some_and(|stack| !valid_stack(stack) || !self.accepts(slot, stack.block))
+        {
+            return false;
+        }
+        let input = self.feed.map(|stack| stack.block);
+        std::mem::swap(self.slot_mut(slot), source);
+        self.reset_if_feed_changed(input);
+        true
+    }
+
+    fn store_pockets(&mut self, pockets: &[Option<Stack>]) {
+        let input = self.feed.map(|stack| stack.block);
+        for (slot, &stack) in Slot::ALL.into_iter().zip(pockets) {
+            *self.slot_mut(slot) = stack;
+        }
         self.reset_if_feed_changed(input);
     }
 
@@ -476,7 +547,6 @@ pub fn pulse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inventory::SLOTS;
 
     const REALM: Realm = Realm::Lowlands;
     const ORIGIN: Pos = [0, 0, 0];
@@ -486,11 +556,7 @@ mod tests {
     }
 
     fn kit() -> Inventory {
-        Inventory {
-            slots: [None; SLOTS],
-            selected: 0,
-            cursor: None,
-        }
+        Inventory::default()
     }
 
     fn runway(facing: Facing, payload: Option<Stack>) -> Machine {
@@ -973,6 +1039,61 @@ mod tests {
         kiln.click(Slot::Output, &mut kit, true);
         assert_eq!(kiln.output, stack(Block::Brick, 1));
         assert_eq!(kit.cursor, stack(Block::Brick, 2));
+    }
+
+    #[test]
+    fn shared_workshop_gestures_keep_feed_fuel_and_output_rules() {
+        let mut machine = kiln(Block::Clay, Block::Log);
+        machine.output = stack(Block::Brick, 12);
+        assert!(machine.fire());
+        let progress = machine.elapsed;
+        let mut stock = kit();
+        stock.cursor = stack(Block::Log, 5);
+        machine.spread(
+            &mut stock,
+            [
+                Slot::Feed.pocket(),
+                Slot::Fuel.pocket(),
+                Slot::Output.pocket(),
+                8,
+                9,
+            ],
+            SpreadMode::Evenly,
+        );
+        assert_eq!(machine.fuel, stack(Block::Log, 3));
+        assert_eq!(stock.slots[8], stack(Block::Log, 2));
+        assert_eq!(stock.slots[9], stack(Block::Log, 1));
+        assert_eq!(machine.output, stack(Block::Brick, 12));
+        assert_eq!(stock.cursor, None);
+        assert_eq!(machine.elapsed, progress);
+
+        stock.slots[0] = stack(Block::Sand, 3);
+        assert!(!machine.swap_with_belt(&mut stock, Slot::Output, 0));
+        assert!(machine.swap_with_belt(&mut stock, Slot::Output, 1));
+        assert_eq!(stock.slots[1], stack(Block::Brick, 12));
+        assert!(machine.swap_with_belt(&mut stock, Slot::Feed, 0));
+        assert_eq!(machine.feed, stack(Block::Sand, 3));
+        assert_eq!(machine.elapsed, 0);
+
+        stock.cursor = stack(Block::Sand, 1);
+        machine.collect_held(&mut stock, true);
+        assert_eq!(machine.feed, None);
+        assert_eq!(stock.cursor, stack(Block::Sand, 4));
+
+        let mut runway = runway(Facing::North, stack(Block::Clay, 2));
+        runway.filter = Some(Block::Stone);
+        stock.cursor = stack(Block::Sand, 4);
+        runway.spread(
+            &mut stock,
+            [Slot::Output.pocket(), 15],
+            SpreadMode::OnePerPocket,
+        );
+        assert_eq!(runway.output, stack(Block::Clay, 2));
+        assert_eq!(stock.slots[15], stack(Block::Sand, 1));
+        assert_eq!(stock.cursor, stack(Block::Sand, 3));
+        assert!(!runway.swap_with_belt(&mut stock, Slot::Feed, 2));
+        assert!(runway.swap_with_belt(&mut stock, Slot::Output, 2));
+        assert_eq!(stock.slots[2], stack(Block::Clay, 2));
     }
 
     #[test]

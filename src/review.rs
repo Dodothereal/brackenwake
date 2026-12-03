@@ -1,8 +1,11 @@
+mod field_kit;
+mod kit_benchmark;
 mod living_sequence;
 mod workshop_sequence;
 
+pub use field_kit::record as record_kit;
+pub use kit_benchmark::benchmark as benchmark_kit;
 pub use living_sequence::{benchmark as benchmark_terrain, record as record_terrain};
-
 pub use workshop_sequence::benchmark as benchmark_workshop;
 
 use std::error::Error;
@@ -467,6 +470,17 @@ fn aim(live: &mut Live, point: Vec3) {
     let v = point - live.game.player.eye();
     live.game.player.yaw = v.x.atan2(v.z);
     live.game.player.pitch = v.y.atan2(v.xz().length());
+}
+
+fn view_turn(from: Vec2, to: Vec2) -> impl Iterator<Item = Vec2> {
+    let yaw = (to.x - from.x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    let sweep = vec2(yaw, to.y - from.y);
+    let frames = (sweep.abs().max_element() / 0.14).ceil() as usize;
+    (1..=frames).map(move |frame| {
+        let t = frame as f32 / frames as f32;
+        from + sweep * (t * t * (3.0 - 2.0 * t))
+    })
 }
 
 fn center(p: Pos) -> Vec3 {

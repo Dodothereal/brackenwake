@@ -17,7 +17,7 @@ use crate::workshop::{self, Facing, Machine, MachineKind, RunwaySupply};
 use crate::world::{self, Block, Chunk, Pos, Realm, Region};
 
 pub const DEFAULT_SEED: u64 = 67_309;
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 const WORKSHOP_PULSE_TICKS: u8 = 30;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -549,7 +549,7 @@ impl Expedition {
     }
 
     pub fn forge(&mut self, kind: ToolKind) -> bool {
-        if self.equipment.installed() == Some((kind, kind.maximum()))
+        if self.equipment.durability(kind) == Some(kind.maximum())
             || !self.inventory.pay(kind.cost())
         {
             return false;

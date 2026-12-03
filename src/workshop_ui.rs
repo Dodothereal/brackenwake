@@ -4,6 +4,7 @@ use macroquad::prelude::*;
 
 use crate::art::Atlas;
 use crate::inventory::{BELT, Inventory, SLOTS, Stack, valid_stack};
+use crate::stock_ui::{self, Action};
 use crate::workshop::{FIRINGS, Facing, Firing, Machine, MachineKind, RunwaySupply, Slot};
 use crate::world::Block;
 
@@ -30,16 +31,6 @@ const FILTER_BUTTONS: [(Rect, &str); 3] = [
     (Rect::new(174.0, 367.0, 89.0, 31.0), "Use belt"),
     (Rect::new(270.0, 367.0, 89.0, 31.0), "Use held"),
     (Rect::new(366.0, 367.0, 61.0, 31.0), "Clear"),
-];
-const BELT_KEYS: [KeyCode; BELT] = [
-    KeyCode::Key1,
-    KeyCode::Key2,
-    KeyCode::Key3,
-    KeyCode::Key4,
-    KeyCode::Key5,
-    KeyCode::Key6,
-    KeyCode::Key7,
-    KeyCode::Key8,
 ];
 const KILN_FUELS: [Block; 3] = [Block::Log, Block::Boards, Block::Ember];
 
@@ -169,7 +160,7 @@ fn prepare_text() {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pocket {
     Stock(usize),
     Cargo,
@@ -177,6 +168,14 @@ enum Pocket {
 }
 
 impl Pocket {
+    fn index(self) -> usize {
+        match self {
+            Self::Stock(index) => index,
+            Self::Cargo => Slot::Output.pocket(),
+            Self::Payload(slot) => slot.pocket(),
+        }
+    }
+
     fn rect(self) -> Rect {
         match self {
             Self::Stock(index) => {
@@ -270,20 +269,16 @@ fn pockets(kind: MachineKind) -> impl Iterator<Item = Pocket> {
     (0..SLOTS).map(Pocket::Stock).chain(payload.iter().copied())
 }
 
-fn click_at(machine: &mut Machine, kit: &mut Inventory, pointer: Vec2, shift: bool, split: bool) {
-    if let Some(pocket) = pockets(machine.kind).find(|pocket| pocket.rect().contains(pointer)) {
-        pocket.click(machine, kit, shift, split);
-    } else if !split {
-        for (index, facing) in Facing::ALL.into_iter().enumerate() {
-            if direction_button(index).contains(pointer) {
-                machine.facing = facing;
-            }
+fn click_settings(machine: &mut Machine, kit: &Inventory, pointer: Vec2) {
+    for (index, facing) in Facing::ALL.into_iter().enumerate() {
+        if direction_button(index).contains(pointer) {
+            machine.facing = facing;
         }
-        if machine.kind == MachineKind::Runway {
-            for ((rect, _), value) in FILTER_BUTTONS.into_iter().zip(filter_choices(machine, kit)) {
-                if let Some(filter) = value.filter(|_| rect.contains(pointer)) {
-                    machine.filter = filter;
-                }
+    }
+    if machine.kind == MachineKind::Runway {
+        for ((rect, _), value) in FILTER_BUTTONS.into_iter().zip(filter_choices(machine, kit)) {
+            if let Some(filter) = value.filter(|_| rect.contains(pointer)) {
+                machine.filter = filter;
             }
         }
     }
@@ -295,11 +290,10 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
     let c = Canvas::panel(viewport);
     let pointer = (Vec2::from(mouse_position()) - c.origin) / c.scale;
     let left = is_mouse_button_pressed(MouseButton::Left);
-    let right = is_mouse_button_pressed(MouseButton::Right);
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-    if let Some(index) = BELT_KEYS.into_iter().position(is_key_pressed) {
-        kit.selected = index;
-    }
+    let hovered = pockets(machine.kind).find(|pocket| pocket.rect().contains(pointer));
+    let active = hovered.map(|pocket| (pocket.index(), pocket.stack(machine, kit).is_some()));
+    let action = stock_ui::action(active, kit.cursor.is_some(), crate::pressed_belt_slot());
     draw_rectangle(
         0.0,
         0.0,
@@ -312,12 +306,8 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
     draw_payload(c, machine, kiln, supply);
     draw_stock(c, kit);
     draw_settings(c, pointer, machine, kit, atlas, kiln);
-    let mut hovered = None;
     for pocket in pockets(machine.kind) {
-        let over = pocket.rect().contains(pointer);
-        if over {
-            hovered = Some(pocket);
-        }
+        let over = hovered == Some(pocket) || stock_ui::visited(pocket.index());
         draw_pocket(c, atlas, machine, kit, pocket, over);
     }
     draw_readout(c, atlas, hovered, machine, kit, shift);
@@ -325,8 +315,34 @@ pub fn draw(machine: &mut Machine, kit: &mut Inventory, atlas: &Atlas, supply: R
         draw_held(c, atlas, viewport, pointer, hovered, stack);
     }
     // Paint the machine and its supply from the same state before applying a click.
-    if left || right {
-        click_at(machine, kit, pointer, shift, right && !left);
+    match action {
+        Action::Click { pocket, split } => {
+            if let Some(target) = hovered.filter(|target| target.index() == pocket) {
+                target.click(machine, kit, false, split);
+            }
+        }
+        Action::Transfer(pocket) => {
+            if let Some(target) = hovered.filter(|target| target.index() == pocket) {
+                target.click(machine, kit, true, false);
+            }
+        }
+        Action::Belt {
+            pocket: Some(pocket),
+            slot,
+        } if pocket < SLOTS => kit.swap_with_belt(pocket, slot),
+        Action::Belt {
+            pocket: Some(pocket),
+            slot,
+        } => {
+            if let Some(payload) = Slot::from_pocket(pocket) {
+                machine.swap_with_belt(kit, payload, slot);
+            }
+        }
+        Action::Belt { pocket: None, slot } => kit.selected = slot,
+        Action::Gather(pocket) => machine.collect_held(kit, pocket >= SLOTS),
+        Action::Spread(drag) => machine.spread(kit, drag.pockets(), drag.mode()),
+        Action::None if left => click_settings(machine, kit, pointer),
+        Action::None | Action::Pending => {}
     }
 }
 
@@ -350,12 +366,19 @@ fn draw_frame(c: Canvas, atlas: &Atlas, block: Block) {
     let x = c.shortcut(18.0, 487.0, "LMB", "Pick up / Place");
     let x = c.shortcut(x + 25.0, 487.0, "RMB", "Split / Place one");
     let x = c.shortcut(x + 25.0, 487.0, "Shift+Click", "Transfer");
-    c.shortcut(x + 25.0, 487.0, "1-8", "Select belt");
+    c.shortcut(x + 25.0, 487.0, "1-8", "Swap / Select");
 }
 
 fn draw_stock(c: Canvas, kit: &Inventory) {
     c.plate(STOCK, SPRUCE, RULE);
     c.text("Field kit", 471.0, 112.0, 26, PARCHMENT);
+    c.right(
+        "Drag to spread / Double-click to gather",
+        855.0,
+        111.0,
+        14,
+        MUTED,
+    );
     for (name, slots, baseline) in [
         ("BELT", &kit.slots[..BELT], 136.0),
         ("PACK", &kit.slots[BELT..], 221.0),
