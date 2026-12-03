@@ -1,3 +1,5 @@
+mod gathering;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -20,15 +22,7 @@ use crate::{Live, Panel, SIM_HZ, SIM_STEP};
 use Block::*;
 
 const FINISHES: [Block; 5] = [ReedMat, RiftPaver, ChalkMosaic, MarbledBrick, CopperFacet];
-const RESTOCK: [(Block, u16); 7] = [
-    (Boards, 13),
-    (Log, 1),
-    (Clay, 4),
-    (Sand, 1),
-    (Basalt, 5),
-    (Chalk, 3),
-    (Bloom, 4),
-];
+const SPADE_USES: u16 = 6; // The starter dirt, four clay and one sand.
 
 type Totals = [i32; Block::ALL.len()];
 
@@ -57,6 +51,7 @@ pub async fn record(
     crate::ui::set_field_kit_review_view(false);
     live.prime_view(atlas);
     starter_outpost(&mut film, live, atlas, &approach).await?;
+    gathering::record(&mut film, live, atlas).await?;
     workshop(&mut film, live, atlas).await?;
     finish_outpost(&mut film, live, atlas).await?;
     film.finish()
@@ -85,6 +80,10 @@ impl Plot {
     fn kiln(self) -> Pos {
         self.at(3, 0, -1)
     }
+
+    fn waypost(self) -> Pos {
+        self.at(-3, 0, -3)
+    }
 }
 
 struct Film {
@@ -93,7 +92,9 @@ struct Film {
     encoder: Option<Encoder>,
     plot: Plot,
     placed: Vec<(Pos, Block)>,
-    dug: Vec<Pos>,
+    dug: Vec<(Realm, Pos)>,
+    camp_wayposts: Vec<(Realm, Pos)>,
+    outpost_while_away: Totals,
     frame: usize,
     step: usize,
     chapter: &'static str,
@@ -119,6 +120,8 @@ impl Film {
             plot,
             placed: Vec::new(),
             dug: Vec::new(),
+            camp_wayposts: Vec::new(),
+            outpost_while_away: [0; Block::ALL.len()],
             frame: 0,
             step: 0,
             chapter: "starter expedition",
@@ -175,8 +178,11 @@ impl Film {
     }
 
     fn stock(&self, game: &mut Expedition) -> Totals {
-        let mut total = [0; Block::ALL.len()];
-        let mut add = |stack: Stack| total[stack.block as usize] += i32::from(stack.count);
+        let mut total = if game.terrain.realm == Realm::Lowlands {
+            self.outpost_stock(game)
+        } else {
+            self.outpost_while_away
+        };
         for stack in game
             .inventory
             .slots
@@ -184,8 +190,14 @@ impl Film {
             .flatten()
             .chain(game.inventory.cursor)
         {
-            add(stack);
+            total[stack.block as usize] += i32::from(stack.count);
         }
+        total
+    }
+
+    fn outpost_stock(&self, game: &mut Expedition) -> Totals {
+        let mut total = [0; Block::ALL.len()];
+        let mut add = |stack: Stack| total[stack.block as usize] += i32::from(stack.count);
         if let Some((cache, _)) = game.cache_inventory(self.plot.cache()) {
             for stack in cache.slots.into_iter().flatten() {
                 add(stack);
@@ -389,6 +401,10 @@ impl Film {
     }
 
     async fn place(&mut self, live: &mut Live, atlas: &Atlas, at: Pos, block: Block) -> Result<()> {
+        require(
+            live.game.terrain.realm == Realm::Lowlands,
+            "Field Kit replay construction belongs to the Lowlands outpost",
+        )?;
         self.panel = None;
         let before = self.stock(&mut live.game);
         let kit = &mut live.game.inventory;
@@ -444,10 +460,14 @@ impl Film {
     ) -> Result<()> {
         self.panel = None;
         let before = self.stock(&mut live.game);
-        let existing = self
-            .placed
-            .iter()
-            .position(|&(pos, item)| pos == at && item == block);
+        let realm = live.game.terrain.realm;
+        let existing = (realm == Realm::Lowlands)
+            .then(|| {
+                self.placed
+                    .iter()
+                    .position(|&(pos, item)| pos == at && item == block)
+            })
+            .flatten();
         let previous = vec2(live.game.player.yaw, live.game.player.pitch);
         aim(live, center(at) + Vec3::Y * 0.40);
         require(
@@ -459,6 +479,10 @@ impl Film {
         let max_frames =
             (live.game.equipment.seconds_to_collect(block) / frame_time).ceil() as usize + 2;
         for _ in 0..max_frames {
+            require(
+                live.hit().is_some_and(|hit| hit.block == at),
+                format!("lost sight of {} at {at:?} during timed work", block.name()),
+            )?;
             let collected = live.work(frame_time, self.now());
             self.draw(live, atlas, Movement::default(), None).await?;
             if collected == Some(block) {
@@ -477,7 +501,7 @@ impl Film {
                         &[],
                     );
                 }
-                self.dug.push(at);
+                self.dug.push((realm, at));
                 return self.receipt(
                     live,
                     before,
@@ -581,21 +605,69 @@ impl Film {
                     .slots
                     == bin
                 && actual_kiln == kiln
-                && self.stock(&mut restored) == expected
-                && self
-                    .placed
-                    .iter()
-                    .all(|&(pos, block)| restored.terrain.sample(pos) == block)
-                && self
-                    .dug
-                    .iter()
-                    .all(|&pos| restored.terrain.sample(pos) == Air),
+                && self.stock(&mut restored) == expected,
             format!(
                 "{name}: restored position, pin, cursor, tool rack, cache, kiln or world differs"
             ),
         )?;
+        self.verify_world(live, &mut restored, name)?;
         self.row(live, "verify checkpoint reload", None, name, &[], "")?;
         Ok(restored)
+    }
+
+    fn verify_world(&mut self, live: &Live, restored: &mut Expedition, name: &str) -> Result<()> {
+        let terrain = &mut restored.terrain;
+        let original_realm = terrain.realm;
+        for realm in Realm::ALL {
+            let placed = self
+                .placed
+                .iter()
+                .copied()
+                .filter(|_| realm == Realm::Lowlands);
+            let dug = self
+                .dug
+                .iter()
+                .filter(|&&(source, _)| source == realm)
+                .map(|&(_, pos)| (pos, Air));
+            let markers = self
+                .camp_wayposts
+                .iter()
+                .filter(|&&(source, _)| source == realm)
+                .map(|&(_, pos)| (pos, Anchor));
+            let mut edits = placed.chain(dug).chain(markers).peekable();
+            if edits.peek().is_none() {
+                continue;
+            }
+            if terrain.realm != realm {
+                terrain.enter(realm);
+            }
+            let mut count = 0;
+            for (pos, block) in edits {
+                // Load the underlying voxel too, so missing harvest edits cannot appear as Air.
+                terrain.prepare(world::region_at(pos));
+                require(
+                    terrain.sample(pos) == block,
+                    format!(
+                        "{name}: {} {pos:?} should be {}",
+                        realm.name(),
+                        block.name()
+                    ),
+                )?;
+                count += 1;
+            }
+            self.row(
+                live,
+                "verify reopened terrain",
+                None,
+                &format!("{name} / {} / {count} edits", realm.name()),
+                &[],
+                "",
+            )?;
+        }
+        if terrain.realm != original_realm {
+            terrain.enter(original_realm);
+        }
+        Ok(())
     }
 
     fn finish(mut self) -> Result<()> {
@@ -853,66 +925,10 @@ async fn starter_outpost(
 
 async fn workshop(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Result<()> {
     let plot = film.plot;
-    film.chapter = "demonstration restock";
-    film.open(live, Panel::Cache(plot.cache()))?;
-    let before = film.stock(&mut live.game);
-    let (cache, _) = live
-        .game
-        .cache_inventory(plot.cache())
-        .ok_or("restock cache missing")?;
-    for (index, (block, quantity)) in RESTOCK.into_iter().enumerate() {
-        let slot = &mut cache.slots[index + 1];
-        require(
-            slot.is_none(),
-            "restock would overwrite starter cache stock",
-        )?;
-        *slot = stack(block, quantity);
-    }
-    let restock = RESTOCK.map(|(block, count)| (block, i32::from(count)));
-    film.receipt(live, before, "demonstration fixture", Some(plot.cache()), "Staged raw restock in the established outpost cache; no crafted finishes or fired products added", &restock)?;
-    film.shot(
-        live,
-        atlas,
-        "demonstration-restock",
-        "Demonstration restock / staged raw materials",
-        48,
-    )
-    .await?;
-    let before = film.stock(&mut live.game);
-    let (cache, kit) = live
-        .game
-        .cache_inventory(plot.cache())
-        .ok_or("restock cache missing")?;
-    for index in 1..=RESTOCK.len() {
-        cache.take_to_kit(kit, index);
-        require(
-            cache.slots[index].is_none(),
-            format!("restock pocket {index} did not transfer fully"),
-        )?;
-    }
-    require(
-        cache.slots[0] == stack(Boards, 2),
-        "restock changed the starter cache reserve",
-    )?;
-    film.receipt(
-        live,
-        before,
-        "cache to kit",
-        Some(plot.cache()),
-        "Transferred every staged supply stack; the starter boards remain in A1",
-        &[],
-    )?;
-    film.shot(
-        live,
-        atlas,
-        "restock-transferred",
-        "Transfer the staged raw stock into the Field Kit",
-        26,
-    )
-    .await?;
-
     film.chapter = "workshop receipts";
     film.open(live, Panel::FieldKit)?;
+    film.craft(live, Slate, 1, false)?;
+    film.craft(live, Lamp, 1, false)?;
     film.craft(live, Brick, 1, false)?;
     film.craft(live, Kiln, 1, false)?;
     film.place(live, atlas, plot.kiln(), Kiln).await?;
@@ -1110,8 +1126,10 @@ async fn workshop(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Result<()>
 
     film.open(live, Panel::Trestle(plot.trestle()))?;
     film.fit(live, ToolKind::KilnChisel)?;
+    let spade = ToolKind::SiltSpade;
+    let spade_life = spade.maximum() - SPADE_USES;
     require(
-        worn(live, ToolKind::SiltSpade),
+        live.game.equipment.durability(spade) == Some(spade_life),
         "fitting chisel reset spade wear",
     )?;
     film.shot(
@@ -1134,9 +1152,8 @@ async fn workshop(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Result<()>
     let before = film.stock(&mut live.game);
     let equipment = &mut live.game.equipment;
     require(
-        equipment.select(ToolKind::SiltSpade)
-            && equipment.equipped()
-                == Some((ToolKind::SiltSpade, ToolKind::SiltSpade.maximum() - 1))
+        equipment.select(spade)
+            && equipment.equipped() == Some((spade, spade_life))
             && worn(live, ToolKind::KilnChisel),
         "drawing the worn spade changed the rack or tool wear",
     )?;
@@ -1145,14 +1162,14 @@ async fn workshop(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Result<()>
         before,
         "draw worn tool",
         Some(plot.trestle()),
-        "Silt Spade 55 in hand; Kiln Chisel 63 in rack; no fitting cost",
+        "Silt Spade 50 in hand; Kiln Chisel 63 in rack; no fitting cost",
         &[],
     )?;
     film.shot(
         live,
         atlas,
         "draw-worn-spade",
-        "Draw the 55-use spade / the 63-use chisel stays in the rack",
+        "Draw the 50-use spade / the 63-use chisel stays in the rack",
         38,
     )
     .await?;
@@ -1182,7 +1199,7 @@ async fn fire(film: &mut Film, live: &mut Live, atlas: &Atlas, input: Block) -> 
     }
     require(
         kiln.stack(Slot::Feed) == stack(input, 1),
-        "staged feed was not exactly one input",
+        "kiln feed was not exactly one input",
     )?;
     film.receipt(live, before, "kiln load feed", Some(pos), input.name(), &[])?;
     film.caption = format!(
@@ -1265,7 +1282,7 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
         .ok_or("outpost cache missing")?;
     cache.store_from_kit(kit, source);
     require(
-        cache.slots[1] == stack(CinderBrick, 1) && kit.owned(CinderBrick) == 0,
+        cache.slots.contains(&stack(CinderBrick, 1)) && kit.owned(CinderBrick) == 0,
         "spare kiln product did not reach the cache",
     )?;
     film.receipt(
@@ -1273,7 +1290,7 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
         before,
         "store kiln product",
         Some(plot.cache()),
-        "One spare Cinder Brick stored alongside the original two boards",
+        "One spare Cinder Brick stored alongside the reserved starter stock",
         &[],
     )?;
     film.shot(
@@ -1306,7 +1323,7 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
 
     let inventory = &live.game.inventory;
     require(
-        inventory.owned(Boards) == 1
+        inventory.owned(Boards) == 2
             && inventory.owned(Glaze) == 1
             && [
                 Log,
@@ -1314,6 +1331,7 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
                 Slate,
                 Clay,
                 Sand,
+                Ember,
                 Basalt,
                 Chalk,
                 Bloom,
@@ -1322,9 +1340,16 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
             ]
             .into_iter()
             .all(|block| inventory.owned(block) == 0),
-        "raw restock and starter ingredient balance is incomplete",
+        "gathered ingredient balance is incomplete",
     )?;
-    film.row(live, "close out ingredients", None, "All staged raw inputs consumed or placed against receipts; starter boards retained in the kit and cache", &[], "")?;
+    film.row(
+        live,
+        "close out ingredients",
+        None,
+        "Harvested inputs accounted for: two spare sawn boards, one glaze and one cached Cinder Brick",
+        &[],
+        "",
+    )?;
 
     film.walk(
         live,
@@ -1414,7 +1439,16 @@ async fn finish_outpost(film: &mut Film, live: &mut Live, atlas: &Atlas) -> Resu
         live,
         atlas,
         "reopened-cache",
-        "Reopened cache / starter boards and fired Cinder Brick",
+        "Reopened cache / starter reserves and fired Cinder Brick",
+        37,
+    )
+    .await?;
+    film.open(live, Panel::Machine(plot.kiln(), Kiln))?;
+    film.shot(
+        live,
+        atlas,
+        "reopened-kiln",
+        "Reopened kiln / all three pockets clear after firing",
         37,
     )
     .await?;

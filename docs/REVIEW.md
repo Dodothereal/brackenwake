@@ -23,7 +23,7 @@ Living Terrain has a separate route and a clear-versus-weather benchmark. The ro
 
 The weather benchmark samples 120 clear and 120 weather frames per realm after each warm-up. It reports frame interval, fixed-step simulation, CPU draw submission, and weather intensity. Check that cave lighting stays continuous when a lamp is placed or removed across chunk boundaries. Test native controls separately from the replay.
 
-Field Kit records a starting-kit build, on-foot placement and collection, stock gestures, tool wear, kiln firing, and placement of five finish blocks. The route labels the demonstration restock and records every material addition and spend from that point onward. Reopen its checkpoints to verify inventory, tool rack, pins, and fixture state. Confirm native drags, double-clicks, number keys, and search with direct input as a separate check.
+Field Kit records a fresh expedition from the starter outpost through material gathering in three realms, tool fitting, kiln firing, and placement of five finishes. The replay labels camera cuts to harvesting sites and uses ordinary raycast placement, timed gathering, recipes, and Wayposts. The stock receipts record acquisitions, spending, transfers, and reloading. Reopen the checkpoints to verify inventory, tool wear, pins, and fixtures. Use direct native input to check recipe previews, search, drags, double-clicks, and full, partial, and refused transfers.
 
 ```sh
 ./target/release/brackenwake --capture-kit .review/field-kit --encoder ffmpeg
